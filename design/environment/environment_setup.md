@@ -11,7 +11,8 @@
 | 노드 | GPU | Driver (CUDA 상한) | 비고 |
 |---|---|---|---|
 | master | RTX 4090 ×3, sm_89 | 550.127.05 (12.4) | 로그인 노드. 환경 생성·빌드 확인용 |
-| n01 | RTX A6000 ×8, sm_86, 48 GB | 550.127.05 (12.4) | 실험 노드 후보. `RmProfilingAdminOnly: 1` |
+| n01 | RTX A6000 ×8, sm_86, 48 GB | 550.127.05 (12.4) | 실험 노드 후보. `RmProfilingAdminOnly: 1`. 11/02 빈 GPU가 있어도 작업이 들어가지 않음 |
+| n02 | RTX A6000 ×8, sm_86, 48 GB (84 SM, L2 6 MiB) | 550.127.05 (12.4) | n01과 같은 GPU. **smoke test 통과(11/02)** |
 | n03 | RTX PRO 6000 ×8 (Blackwell) | 미확인 (GPU 전부 할당 중) | Blackwell은 CUDA ≥ 12.8 필요 |
 
 - 환경: `conda env create -f env/environment.yml` → `specsamp` (Python 3.11, torch 2.8.0+cu128, conda CUDA toolkit 12.8.1, ninja)
