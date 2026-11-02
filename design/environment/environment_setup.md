@@ -19,7 +19,7 @@
 - n03의 Blackwell 때문에 cu128로 통일했다. driver 550 노드에서는 CUDA minor version compatibility로 동작하며, PTX JIT를 피하려고 extension은 `TORCH_CUDA_ARCH_LIST="8.6;12.0"`으로 SASS를 직접 만든다.
 - 사용: `source env/activate.sh` (CUDA_HOME, arch, 노드별 extension 빌드 캐시 설정)
 - 확인: `sbatch -w n01 env/smoke_test.sbatch` / `sbatch -w n03 env/smoke_test.sbatch`. 로그는 `logs/`
-- Slurm QOS `normal`: 사용자당 CPU 8, GPU 4, 메모리 80 GB, 최대 2일. 작업당 `-c 4` 정도로 둔다.
+- Slurm QOS `normal`: 사용자당 CPU 8, GPU 4, 메모리 80 GB, 최대 2일. 작업당 CPU는 최대 2개(`-c 2`)로 둔다.
 
 ## 1. 환경이 충족해야 할 요구사항
 
