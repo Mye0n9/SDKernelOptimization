@@ -3,7 +3,7 @@
 #SBATCH -J specsamp-smoke
 #SBATCH -p gpu
 #SBATCH --gres=gpu:1
-#SBATCH -c 4
+#SBATCH -c 2
 #SBATCH -t 00:30:00
 #SBATCH -o logs/smoke-%j-%N.out
 
