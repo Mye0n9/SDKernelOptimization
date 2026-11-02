@@ -1,12 +1,12 @@
 {
-  "collected_at": "2026-11-02T19:34:40+0900",
+  "collected_at": "2026-11-02T19:50:46+0900",
   "host": "n02",
-  "slurm_job_id": "283190",
+  "slurm_job_id": "283193",
   "cuda_visible_devices": "0",
   "os": "Linux-5.15.0-139-generic-x86_64-with-glibc2.31",
   "python": "3.11.18",
   "git": {
-    "sha": "4f165fc3b7cb94c395924831a48079db4334dcae",
+    "sha": "665f3032b07713daee021393965996f762636e2a",
     "dirty": true
   },
   "torch": {
@@ -26,7 +26,7 @@
     "pandas": "3.1.0",
     "transformers": "5.22.1",
     "triton": "3.4.0",
-    "flashinfer-python": null,
+    "flashinfer-python": "0.7.2.post1",
     "vllm": null
   },
   "gpus": [
@@ -46,7 +46,7 @@
         "clocks.mem": "8000",
         "clocks.max.sm": "2100",
         "clocks.max.mem": "8001",
-        "temperature.gpu": "43",
+        "temperature.gpu": "38",
         "power.limit": "300.00",
         "utilization.gpu": "0",
         "memory.used": "4"
