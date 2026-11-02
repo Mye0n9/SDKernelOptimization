@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# Build artifacts
+build/
+*.so
+*.o
+.torch_extensions/
+
+# External code is pinned by SHA in results/baseline_manifest.csv, not committed
+third_party/*
+!third_party/.gitkeep
+
+# Large profiler outputs and dumps
+results/traces/*
+!results/traces/.gitkeep
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+*.pt
+*.npy
+*.npz
+
+# Slurm logs
+slurm-*.out
+logs/
