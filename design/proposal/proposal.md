@@ -16,13 +16,21 @@ Computing for Data Science 2 · Fall 2026 · MyeongSeop Kim
 
 The output must follow the target distribution exactly. I use temperature 1 and full-vocabulary sampling. Tree/block verification and approximate sampling are out of scope.
 
-**Measured motivation.** I measured one decoding step with Qwen2.5-0.5B → Qwen2.5-1.5B on an RTX PRO 6000 Blackwell (HF transformers, KV cache length 512, V = 151936, CUDA events, no profiler).
+**Measured motivation.** Verification has two parts: a **softmax** that turns `B·(2K+1)` logit rows into FP32 probability tensors, and a **sampler** that runs steps 1–3 on those tensors. I timed both, together with the model forward passes, in one decoding step of Qwen2.5-0.5B (draft) → Qwen2.5-1.5B (target). Setup: RTX PRO 6000 Blackwell, HF transformers, KV cache length 512, V = 151936, CUDA events, no profiler.
 
-- At B = 64, K = 8, the FP32 softmax that builds the probability tensors took **2.38 ms**. The sampler that follows took 0.52 ms in vLLM's eager design and 0.10 ms in FlashInfer's lazy design.
-- The sampler alone was below 0.5% of step time in every setting (B ≤ 64, K ≤ 8). Softmax plus sampler reached 2.4%.
-- These shares are lower bounds. The HF loop is launch-bound: a 1-token forward of the 0.5B draft takes 10.7 ms, about 20× its weight-read time. Engines with CUDA Graphs have much shorter steps.
+| B (K = 8) | Target forward | Softmax | Sampler: FlashInfer (lazy) | Sampler: vLLM (eager) |
+|---|---|---|---|---|
+| 1 | 15.2 ms | 0.10 ms | 0.07 ms | 0.10 ms |
+| 16 | 15.5 ms | 0.32 ms | 0.09 ms | 0.16 ms |
+| 64 | 28.4 ms | **2.38 ms** | 0.10 ms | 0.52 ms |
 
-Two conclusions follow. First, most verification time goes into **materializing probabilities**, not into sampling. Second, at serving scale the eager-vs-lazy choice still makes a 5× difference in sampler time.
+Three observations motivate the project.
+
+1. **Verification cost scales differently from the model.** From B = 1 to 64, the target forward grows only 1.9× because every request shares the same weight reads. The softmax grows 25× because its work is proportional to B·K·V. Verification therefore becomes relatively more expensive exactly at serving scale.
+2. **Most of that cost is materializing probabilities, not sampling.** At B = 64 the softmax is 23× the FlashInfer sampler and 4.6× the vLLM sampler. It reads about 0.33 GB of BF16 logits and writes 0.66 GB of FP32 probabilities, which the sampler then reads again. Even at the 1.9 TB/s that a simple streaming kernel reaches on this GPU, this traffic needs about 0.5 ms. The measured 2.38 ms corresponds to only about 0.4 TB/s. A kernel that verifies directly from logits only needs to read the logits once (about 0.17 ms at that rate). Today's sampler-only optimizations cannot capture this gap.
+3. **The sampler design still matters at scale.** At B = 64 the eager vLLM sampler is 5× slower than the lazy FlashInfer one because it processes all K positions. At small B, FlashInfer's time barely changes from B = 1 to 16, which suggests that it is limited by parallelism rather than bytes.
+
+In this HF loop, softmax plus sampler is at most 2.4% of the step, and the sampler alone stays below 0.5%. These shares are lower bounds: the loop is launch-bound (a 1-token forward of the 0.5B draft takes 10.7 ms, about 20× its weight-read time), and engines with CUDA Graphs run much shorter steps. Measuring the shares under such an optimized forward is part of the evaluation.
 
 ### 2. Parallelization and Optimization Strategy
 
