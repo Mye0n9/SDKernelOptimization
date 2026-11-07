@@ -1,0 +1,14 @@
+{
+  "host": "n03",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "torch": "2.8.0+cu128",
+  "git_sha": "add9c27cf47ff0c5f10f3baae6ead100dfc5c90f",
+  "git_dirty": true,
+  "time": "2026-11-08T03:00:36+0900",
+  "target": "Qwen/Qwen2.5-1.5B",
+  "draft": "Qwen/Qwen2.5-0.5B",
+  "ctx": 512,
+  "sessions": 5,
+  "dtype": "bfloat16",
+  "attn": "sdpa"
+}
