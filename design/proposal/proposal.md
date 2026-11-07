@@ -32,43 +32,37 @@ Two conclusions follow. First, most verification time goes into **materializing 
 - **vLLM [4] (eager):** materializes FP32 target probabilities, then samples a correction token for every (request, position) before acceptance is known. It reads about K× the needed bytes and generates `[B,V]` random noise twice.
 - **FlashInfer [3] (lazy):** reads only the rejected row in one fused kernel, but it requires precomputed probabilities and uses one thread block per request, which leaves most SMs idle at small B.
 
-**Kernel stages.** S1–S3 take probabilities as input and form the backbone. S4 extends the scope to logits and is the core improvement target.
+**Kernel stages.** S0 is the base code; S1–S3 take probabilities as input; S4 starts from logits and is the core target.
 
-| Stage | Parallelization | Purpose |
-|---|---|---|
-| S0 Reproduce | PyTorch FP64 reference; Wagner exact kernel; PyTorch softmax + sampler pipeline | Correctness oracle; base code |
-| S1 Fused eager | Grid `[B,K]`, one block per position; residual reduction and sampling fused; no `[B,K,V]` intermediates or CPU syncs | Maximum parallelism, K× bytes |
-| S2 Lazy | Warp-parallel acceptance test, then only the rejected/bonus row per request; rejection index kept on GPU | Minimum bytes at large B·K |
-| S3 Multi-block lazy | G blocks split one row: partial sums → segment selection → search in segment | Restores parallelism at small B |
-| **S4 Logits-fused verification** | Pass 1: one streaming read of all BF16 logit rows computes per-row max and log-sum-exp with an online softmax [7], so no probability tensor is written. Pass 2: candidate probabilities are computed from logits for the acceptance test. Pass 3: only the rejected/bonus row is reread, and `max(p−q, 0)` is computed on the fly for the lazy (or multi-block) correction | Removes FP32 probability materialization; reads BF16 logits about once |
-| Common optimizations | 128-bit vectorized loads, warp-shuffle reductions, block/tile tuning, L2 reuse, in-kernel Philox RNG | Isolated by ablation |
+| Stage | Idea |
+|---|---|
+| S0 Baseline | FP64 reference, Wagner kernel, PyTorch softmax + sampler |
+| S1 Fused eager | One block per (request, position); no intermediates or CPU syncs |
+| S2 Lazy | Acceptance test first, then process only the rejected/bonus row |
+| S3 Multi-block lazy | Split that row across G blocks to use idle SMs at small B |
+| **S4 Logits-fused** | Online-softmax [7] log-sum-exp from BF16 logits, then acceptance and lazy correction computed from logits on the fly; no FP32 probability tensor |
+
+All stages share vectorized loads, warp-shuffle reductions, and block-size tuning; their effects are measured by ablation.
 
 FlashInfer's top-k kernel already splits one row across CTAs, and FlashSampling [8] fuses sampling into the LM head for ordinary decoding. I therefore do not claim multi-block or fusion as new techniques. The contribution is applying them to exact **speculative** verification, where two distributions, the acceptance chain, and the residual distribution must be handled together.
 
 **Analysis.** Each stage is placed on a Roofline using Nsight Compute (DRAM throughput, occupancy, register/spill) [5, 6]. Without counter access, I use an analytical Roofline built from measured time and computed bytes, plus a block-count sweep. A bytes-and-parallelism model predicts which stage wins for each (B, K, V), and measurements check the prediction.
 
-**Correctness and evaluation.** Acceptance lengths and outputs are checked against the FP64 reference. Output distributions are tested with at least 100K samples using total-variation distance and confidence intervals. The reference and the three baseline wrappers already pass first-token and acceptance-rate tests. Timing uses CUDA events after warm-up, at least 5 sessions with randomized order, and median/p95 with paired-speedup confidence intervals. I report:
-
-- verification time from logits to tokens: S4 versus "PyTorch softmax + FlashInfer/vLLM" and versus S1–S3;
-- sampler-only speedups over the base code (Wagner, PyTorch);
-- step-time savings in the Qwen loop, both as measured and with a CUDA-Graph forward that removes launch overhead.
-
-Inputs are synthetic (`q = (1−λ)p + λr`, candidates drawn from q) and real Qwen2.5 logits. Hardware is an RTX PRO 6000 Blackwell and an RTX A6000; software is CUDA 12.8 with PyTorch 2.8 extensions.
+**Correctness and evaluation.** Outputs are checked against the FP64 reference, and output distributions are tested statistically (≥ 100K samples, total-variation distance). Timing uses CUDA events with repeated sessions and paired-speedup confidence intervals. I compare logits-to-tokens time against PyTorch softmax + FlashInfer/vLLM, and report step-time savings in the Qwen loop. Inputs are synthetic and real Qwen2.5 logits; hardware is an RTX PRO 6000 Blackwell and an RTX A6000 (CUDA 12.8, PyTorch 2.8).
 
 **Fallback.** If S4 is not finished or not correct, the deliverable is S1–S3 with the Roofline analysis, and the measured verification breakdown is the motivation.
 
 ### 3. Tasks and Tentative Completion Dates
 
-Already done: environment, FP64 reference, timing harness, baseline wrappers, execution-path analysis, and the first verification-share measurement.
+Done: environment, FP64 reference, baseline wrappers, first time measurement.
 
 | Date | Task |
 |---|---|
-| 11/12 | Share map with a CUDA-Graph forward and on the A6000; real Qwen logits dumped |
-| 11/16 | S1 fused eager and S2 lazy with correctness tests; speedups over Wagner and PyTorch |
-| 11/23 | S4 logits-fused verification (lazy correction) with correctness tests |
-| 11/29 | S3 multi-block, common-optimization ablation, Nsight Compute and Roofline; comparison with FlashInfer/vLLM; step-time savings |
-| 12/04 → 12/07 | Results and 5-minute English talk → final presentation |
-| 12/13 | Final report (≤ 7 pages) and reproducible code |
+| 11/16 | S1, S2 with correctness tests |
+| 11/23 | S4 logits-fused verification |
+| 11/29 | S3, ablation, Roofline, baseline comparison |
+| 12/07 | Final presentation |
+| 12/13 | Final report and code |
 
 ### 4. References
 
