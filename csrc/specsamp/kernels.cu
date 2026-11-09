@@ -1,4 +1,4 @@
-// S1 fused eager, S2 lazy, S4 logits-fused chain speculative sampling (proposal_final §2).
+// S1 fused eager, S2 lazy, S3 multi-block lazy, S4 logits-fused chain speculative sampling (proposal_final §2).
 //
 // 공통 입출력
 //   cand      [B,K]    int64  q에서 샘플링된 후보
@@ -92,6 +92,98 @@ __global__ void __launch_bounds__(BLOCK) s2_lazy_kernel(const int64_t* __restric
     tok = sample_prob<BLOCK, VEC>(ProbW<T, VEC>{prow}, V, u, sm);
   }
   if (threadIdx.x == 0) write_output(cand, b, K, j, tok, out, acc_len);
+}
+
+// ============================================================== S3 multi-block lazy
+// grid (G, B). 요청 b의 거부 행(또는 bonus 행)을 G개 구간으로 나눠 G개 block이 처리한다.
+// 1) 모든 block이 수락 chain을 다시 판정한다(K개 scalar load, S2와 같은 판정이라 결과도 같다).
+// 2) block g는 구간 g의 weight 합을 workspace에 쓴다 → 행 전체를 G개 SM이 병렬로 한 번 읽는다.
+// 3) 요청 b의 마지막 block이 G개 부분합을 block scan해 u·total이 들어가는 구간 g*를 찾고,
+//    g* 구간만 scan한다(행의 1/G). S2는 같은 일을 block 하나로 행 전체 reduce + scan 했다.
+template <int BLOCK, int VEC, typename T>
+__global__ void __launch_bounds__(BLOCK) s3_multiblock_kernel(const int64_t* __restrict__ cand,
+                                                              const T* __restrict__ q, const T* __restrict__ p,
+                                                              Uniforms U, int K, int64_t V, int G, int64_t chunk,
+                                                              float* ws_sum, unsigned* counter, int64_t* out,
+                                                              int* acc_len) {
+  __shared__ SampleSmem sm;
+  __shared__ int s_j, s_g;
+  __shared__ float s_target;
+  __shared__ bool is_last;
+  const int g = blockIdx.x;
+  const int64_t b = blockIdx.y;
+
+  // ---- 1) 수락 판정
+  if (threadIdx.x < kWarp) {
+    const int lane = threadIdx.x;
+    bool rej = false;
+    if (lane < K) {
+      const int64_t x = cand[b * K + lane];
+      const float qx = to_f(q[(b * K + lane) * V + x]);
+      const float px = to_f(p[(b * (K + 1) + lane) * V + x]);
+      rej = !(U.accept(b, lane) * qx < px);
+    }
+    const unsigned m = __ballot_sync(kFull, rej);
+    if (lane == 0) s_j = m ? __ffs(m) - 1 : K;
+  }
+  __syncthreads();
+  const int j = s_j;
+  const T* prow = p + (b * (K + 1) + j) * V;
+  const T* qrow = j < K ? q + (b * K + j) * V : nullptr;
+  const ResidW<T, VEC> wr{prow, qrow};
+  const ProbW<T, VEC> wp{prow};
+
+  // ---- 2) 구간 부분합
+  const int64_t lo = (int64_t)g * chunk, hi = min(V, lo + chunk);
+  const float part = j < K ? row_total_range<BLOCK, VEC>(wr, lo, hi, sm) : row_total_range<BLOCK, VEC>(wp, lo, hi, sm);
+  if (threadIdx.x == 0) {
+    ws_sum[b * G + g] = part;
+    __threadfence();
+    is_last = atomicAdd(&counter[b], 1u) == (unsigned)(G - 1);
+  }
+  __syncthreads();
+  if (!is_last) return;
+  __threadfence();
+
+  // ---- 3) 구간 선택: G개 부분합의 block scan (G <= BLOCK, host가 보장)
+  const float u = U.sample(b);
+  const float s = (int)threadIdx.x < G ? __ldcg(&ws_sum[b * G + threadIdx.x]) : 0.f;
+  float total;
+  const float incl = block_incl_scan<BLOCK>(s, sm.red, &total);
+  int64_t tok;
+  if (!(total > 0.f)) {
+    // residual mass 0 (p_j == q_j 수치 경계): reference처럼 p_j 전체에서 뽑는다. 드문 경로라 block 하나로 처리.
+    tok = sample_prob<BLOCK, VEC>(wp, V, u, sm);
+  } else {
+    const float target = u * total;
+    if (threadIdx.x == 0) s_g = BLOCK;
+    __syncthreads();
+    if ((int)threadIdx.x < G && incl > target) atomicMin(&s_g, (int)threadIdx.x);
+    __syncthreads();
+    if (s_g == BLOCK) {  // 반올림으로 못 찾음: 합이 양수인 마지막 구간의 끝
+      __syncthreads();
+      if (threadIdx.x == 0) s_g = -1;
+      __syncthreads();
+      if ((int)threadIdx.x < G && s > 0.f) atomicMax(&s_g, (int)threadIdx.x);
+      __syncthreads();
+      if ((int)threadIdx.x == s_g) s_target = s;  // 구간 끝까지 → 구간의 마지막 양수 index
+    } else if ((int)threadIdx.x == s_g) {
+      s_target = target - (incl - s);  // 구간 안에서의 target
+    }
+    __syncthreads();
+    if (s_g < 0) {
+      tok = V - 1;  // total > 0 인데 양수 구간이 없음: 수치적으로 불가능하지만 범위 밖 접근을 막는다
+    } else {
+      const int64_t glo = (int64_t)s_g * chunk, ghi = min(V, glo + chunk);
+      const long long r = j < K ? row_sample_range<BLOCK, VEC>(wr, glo, ghi, s_target, sm)
+                                : row_sample_range<BLOCK, VEC>(wp, glo, ghi, s_target, sm);
+      tok = r >= 0 ? r : V - 1;
+    }
+  }
+  if (threadIdx.x == 0) {
+    write_output(cand, b, K, j, tok, out, acc_len);
+    counter[b] = 0;
+  }
 }
 
 // ============================================================== S4 logits-fused
@@ -298,6 +390,36 @@ std::vector<torch::Tensor> s2_lazy(torch::Tensor cand, torch::Tensor q, torch::T
   return {out, acc_len};
 }
 
+std::vector<torch::Tensor> s3_multiblock(torch::Tensor cand, torch::Tensor q, torch::Tensor p,
+                                         c10::optional<torch::Tensor> u_accept, c10::optional<torch::Tensor> u_sample,
+                                         int64_t seed, int64_t offset, torch::Tensor counter, int64_t block, bool vec,
+                                         int64_t G) {
+  check_common(cand, q, p);
+  const int64_t B = cand.size(0), V = q.size(2);
+  const int K = cand.size(1);
+  check_counter(counter, B);
+  const Uniforms U = make_uniforms(u_accept, u_sample, B, K, seed, offset);
+  const int vw = vec_width(q, vec);
+  // 구간 길이는 VEC 배수. G는 block 크기(구간 선택 scan 폭)와 V/VEC를 넘지 않는다.
+  G = std::max<int64_t>(1, std::min<int64_t>({G, V / vw, block}));
+  int64_t chunk = (V + G - 1) / G;
+  chunk = (chunk + vw - 1) / vw * vw;
+  G = (V + chunk - 1) / chunk;
+  TORCH_CHECK(B <= 65535, "B must be <= 65535 (gridDim.y)");
+  auto out = torch::empty({B, K + 1}, cand.options());
+  auto acc_len = torch::empty({B}, cand.options().dtype(torch::kInt32));
+  auto ws = torch::empty({B * G}, q.options().dtype(torch::kFloat32));
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const dim3 grid((unsigned)G, (unsigned)B);
+  SS_DISPATCH_BLOCK(block, SS_DISPATCH_TYPE_VEC(q, vw,
+      s3_multiblock_kernel<BLOCK, VEC, T><<<grid, BLOCK, 0, stream>>>(
+          cand.data_ptr<int64_t>(), reinterpret_cast<const T*>(q.data_ptr()),
+          reinterpret_cast<const T*>(p.data_ptr()), U, K, V, (int)G, chunk, ws.data_ptr<float>(),
+          reinterpret_cast<unsigned*>(counter.data_ptr<int>()), out.data_ptr<int64_t>(), acc_len.data_ptr<int>())));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {out, acc_len};
+}
+
 std::vector<torch::Tensor> s4_logits(torch::Tensor cand, torch::Tensor d, torch::Tensor t,
                                      c10::optional<torch::Tensor> u_accept, c10::optional<torch::Tensor> u_sample,
                                      int64_t seed, int64_t offset, torch::Tensor counter, int64_t block, bool vec,
@@ -336,6 +458,7 @@ std::vector<torch::Tensor> s4_logits(torch::Tensor cand, torch::Tensor d, torch:
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("s1_eager", &specsamp::s1_eager, "S1 fused eager chain speculative sampling");
   m.def("s2_lazy", &specsamp::s2_lazy, "S2 lazy chain speculative sampling");
+  m.def("s3_multiblock", &specsamp::s3_multiblock, "S3 multi-block lazy chain speculative sampling");
   m.def("s4_logits", &specsamp::s4_logits, "S4 logits-fused chain speculative sampling");
   m.def("offset_stride", []() { return (int64_t)specsamp::kOffsetStride; });
 }

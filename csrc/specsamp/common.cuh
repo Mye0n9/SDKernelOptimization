@@ -195,10 +195,11 @@ struct SampleSmem {
   long long result;
 };
 
+// [lo, hi) 구간 weight 합. lo는 VEC 배수, hi는 V 또는 VEC 배수.
 template <int BLOCK, int VEC, class W>
-__device__ float row_total(const W& w, int64_t V, SampleSmem& sm) {
+__device__ float row_total_range(const W& w, int64_t lo, int64_t hi, SampleSmem& sm) {
   float local = 0.f;
-  for (int64_t i = (int64_t)threadIdx.x * VEC; i < V; i += (int64_t)BLOCK * VEC) {
+  for (int64_t i = lo + (int64_t)threadIdx.x * VEC; i < hi; i += (int64_t)BLOCK * VEC) {
     float x[VEC];
     w(i, x);
 #pragma unroll
@@ -207,18 +208,22 @@ __device__ float row_total(const W& w, int64_t V, SampleSmem& sm) {
   return block_sum<BLOCK>(local, sm.red);
 }
 
-// inverse-CDF 샘플링. 모든 thread에 같은 token을 돌려준다.
-// chunk(BLOCK*VEC 원소) 단위로 block scan을 하고, target을 넘는 chunk에서 멈춘다(조기 종료).
-// 반올림 때문에 끝까지 못 찾으면 weight > 0 인 마지막 index를 쓴다.
 template <int BLOCK, int VEC, class W>
-__device__ int64_t row_sample(const W& w, int64_t V, float total, float u, SampleSmem& sm) {
-  const float target = u * total;
+__device__ float row_total(const W& w, int64_t V, SampleSmem& sm) {
+  return row_total_range<BLOCK, VEC>(w, 0, V, sm);
+}
+
+// [lo, hi) 구간 inverse-CDF 샘플링: 구간 안 누적합이 target을 넘는 최초 index. 모든 thread에 같은 값.
+// sub-chunk(BLOCK*VEC 원소) 단위로 block scan을 하고, target을 넘는 sub-chunk에서 멈춘다(조기 종료).
+// 반올림 때문에 끝까지 못 찾으면 구간 안 weight > 0 인 마지막 index, 그것도 없으면 -1.
+template <int BLOCK, int VEC, class W>
+__device__ long long row_sample_range(const W& w, int64_t lo, int64_t hi, float target, SampleSmem& sm) {
   float running = 0.f;
   long long last_pos = -1;
-  for (int64_t base = 0; base < V; base += (int64_t)BLOCK * VEC) {
+  for (int64_t base = lo; base < hi; base += (int64_t)BLOCK * VEC) {
     const int64_t i0 = base + (int64_t)threadIdx.x * VEC;
     float x[VEC];
-    if (i0 < V) {
+    if (i0 < hi) {
       w(i0, x);
     } else {
 #pragma unroll
@@ -257,13 +262,21 @@ __device__ int64_t row_sample(const W& w, int64_t V, float total, float u, Sampl
     }
     running += chunk_total;
   }
-  // fallback: weight > 0 인 마지막 index (전체가 0이면 V-1, reference의 clamp와 같다)
+  // fallback: 구간 안 weight > 0 인 마지막 index
   __syncthreads();
   if (threadIdx.x == 0) sm.result = -1;
   __syncthreads();
   if (last_pos >= 0) atomicMax(&sm.result, last_pos);
   __syncthreads();
   const long long r = sm.result;
+  __syncthreads();  // 다음 호출이 sm.result를 덮기 전에 모두 읽는다
+  return r;
+}
+
+// 행 전체 inverse-CDF 샘플링 (reference.inverse_cdf_sample과 같은 규칙). 전부 0이면 V-1(reference의 clamp).
+template <int BLOCK, int VEC, class W>
+__device__ int64_t row_sample(const W& w, int64_t V, float total, float u, SampleSmem& sm) {
+  const long long r = row_sample_range<BLOCK, VEC>(w, 0, V, u * total, sm);
   return r >= 0 ? r : V - 1;
 }
 

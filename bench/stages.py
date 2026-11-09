@@ -39,7 +39,7 @@ from specsamp.inputs import make_spec_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
 N_SETS = 4  # 최소 묶음 수
-MAX_SETS = 512
+MAX_SETS = 4096
 MIN_BYTES = 0  # main()에서 --min-bytes로 설정
 TAG = ""
 GRAPH = True  # compare에 CUDA Graph replay 전략(graph:<이름>)을 함께 측정
@@ -47,8 +47,11 @@ QWEN_V = 151936
 
 
 def n_sets(B, K, V, elem_bytes):
-    per = (2 * K + 1) * B * V * elem_bytes
-    return int(min(MAX_SETS, max(N_SETS, math.ceil(MIN_BYTES / per))))
+    """MIN_BYTES를 채우는 묶음 수. 묶음 전체 크기가 아니라 lazy 커널이 실제로 읽는 최소량
+    (요청마다 거부 행 p_j, q_j 두 행 = 2·B·V)으로 센다. 전체 크기로 세면 lazy 커널(S2/S3)이
+    읽는 행들은 L2에 들어가 DRAM이 아닌 L2 시간을 잰다(4090에서 S3가 9–15배로 부풀었던 원인)."""
+    touched = 2 * B * V * elem_bytes
+    return int(min(MAX_SETS, max(N_SETS, math.ceil(MIN_BYTES / touched))))
 
 
 def prob_sets(B, K, V, lam):
@@ -179,7 +182,7 @@ def compare(out_dir: Path, quick: bool, shard: tuple[int, int] | None = None):
     Ks = [8] if quick else [4, 8]
     Vs = [QWEN_V] if quick else [32000, QWEN_V]
     lines = []
-    prob_names = ["flashinfer", "vllm", "s1", "s2"]
+    prob_names = ["flashinfer", "vllm", "s1", "s2", "s3"]
     logit_names = ["softmax+flashinfer", "softmax+vllm", "s4"]
     for (B, K, V), anchor in shard_conditions(list(itertools.product(Bs, Ks, Vs)), shard):
         cond = {"B": B, "K": K, "V": V, "lam": 0.5, "anchor": anchor}
@@ -231,22 +234,23 @@ def sweep(out_dir: Path, quick: bool):
     write_csv(out_dir / f"{TAG}sweep_summary.csv", lines)
 
 
-def merge(root: Path, tag: str):
-    """<root>/<host>/<tag>shard*_compare_summary.csv를 합쳐 <root>/<tag>compare_summary.csv로 쓰고,
+def merge(root: Path, tag: str, kind: str = "compare"):
+    """<root>/<host>/<tag>shard*_<kind>_summary.csv를 합쳐 <root>/<tag><kind>_summary.csv로 쓰고,
     ANCHOR 조건의 노드별 시간(전략별 median μs)을 출력한다."""
     lines = []
-    for path in sorted(root.glob(f"*/{tag}shard*_compare_summary.csv")):
+    for path in sorted(root.glob(f"*/{tag}shard*_{kind}_summary.csv")):
         with path.open() as f:
             for r in csv.DictReader(f):
-                lines.append({"host": path.parent.name, "shard": path.name.split("_compare")[0], **r})
+                lines.append({"host": path.parent.name, "shard": path.name.split(f"_{kind}")[0], **r})
     if not lines:
         print("no shard summaries found")
         return
-    write_csv(root / f"{tag}compare_summary.csv", lines)
+    write_csv(root / f"{tag}{kind}_summary.csv", lines)
     anchors = defaultdict(dict)
     for r in lines:
         if r.get("anchor") == "True":
-            anchors[(r["unit"], r["strategy"])][r["shard"] + "@" + r["host"]] = float(r["median_ms"]) * 1e3
+            name = (r["l2"] + ":" if r.get("l2") else "") + r["strategy"]
+            anchors[(r["unit"], name)][r["shard"] + "@" + r["host"]] = float(r["median_ms"]) * 1e3
     print("ANCHOR (B,K,V)=", ANCHOR, "median us per shard@host; spread = max/min")
     for (unit, strat), by in sorted(anchors.items()):
         vals = list(by.values())

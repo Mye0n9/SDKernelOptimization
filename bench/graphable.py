@@ -48,7 +48,8 @@ def _vllm_logits(cand, d, t, seed=0):
 FIXED = {
     "A": {"flashinfer": _fi, "vllm": _vllm,
           "s1": lambda c, q, p, seed=0: lambda: kernels.s1_eager(c, q, p, seed=seed, offset=0)[0],
-          "s2": lambda c, q, p, seed=0: lambda: kernels.s2_lazy(c, q, p, seed=seed, offset=0)[0]},
+          "s2": lambda c, q, p, seed=0: lambda: kernels.s2_lazy(c, q, p, seed=seed, offset=0)[0],
+          "s3": lambda c, q, p, seed=0: lambda: kernels.s3_multiblock(c, q, p, seed=seed, offset=0)[0]},
     "B": {"softmax+flashinfer": _fi_logits, "softmax+vllm": _vllm_logits,
           "s4": lambda c, d, t, seed=0: lambda: kernels.s4_logits(c, d, t, seed=seed, offset=0)[0]},
 }

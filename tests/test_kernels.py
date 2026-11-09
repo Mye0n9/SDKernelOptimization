@@ -17,6 +17,13 @@ if torch.cuda.is_available():
     from specsamp import kernels
 
 
+PROB_STAGES = ["s1", "s2", "s3"]
+
+
+def prob_fn(stage):
+    return {"s1": kernels.s1_eager, "s2": kernels.s2_lazy, "s3": kernels.s3_multiblock}[stage]
+
+
 def uniforms32(B, K, seed):
     """fp32로 반올림한 uniform. 커널과 reference가 정확히 같은 값을 본다."""
     ua, us = make_uniforms(B, K, seed=seed)
@@ -40,13 +47,13 @@ PROB_CASES = [  # B, K, V, lam
 ]
 
 
-@pytest.mark.parametrize("stage", ["s1", "s2"])
+@pytest.mark.parametrize("stage", PROB_STAGES)
 @pytest.mark.parametrize("B,K,V,lam", PROB_CASES)
 def test_prob_stage_matches_reference(stage, B, K, V, lam):
     x = make_spec_inputs(B, K, V, lam=lam, seed=B + K + V)
     ua, us = uniforms32(B, K, seed=7)
     ref = reference_chain_sampling(x.cand_ids, x.q, x.p, ua.double(), us.double())
-    fn = kernels.s1_eager if stage == "s1" else kernels.s2_lazy
+    fn = prob_fn(stage)
     out, acc_len = fn(x.cand_ids, x.q, x.p, ua, us)
     assert out.shape == (B, K + 1) and out.dtype == torch.int64
     assert_matches(out, acc_len, ref, B)
@@ -54,7 +61,7 @@ def test_prob_stage_matches_reference(stage, B, K, V, lam):
         assert (acc_len == K).all()
 
 
-@pytest.mark.parametrize("stage", ["s1", "s2"])
+@pytest.mark.parametrize("stage", PROB_STAGES)
 @pytest.mark.parametrize("block", [128, 256, 512, 1024])
 @pytest.mark.parametrize("vec", [True, False])
 def test_prob_stage_tuning_variants_agree(stage, block, vec):
@@ -62,41 +69,66 @@ def test_prob_stage_tuning_variants_agree(stage, block, vec):
     x = make_spec_inputs(B, K, V, lam=0.6, seed=3)
     ua, us = uniforms32(B, K, seed=4)
     ref = reference_chain_sampling(x.cand_ids, x.q, x.p, ua.double(), us.double())
-    fn = kernels.s1_eager if stage == "s1" else kernels.s2_lazy
+    fn = prob_fn(stage)
     out, acc_len = fn(x.cand_ids, x.q, x.p, ua, us, block=block, vec=vec)
     assert_matches(out, acc_len, ref, B)
 
 
-@pytest.mark.parametrize("stage", ["s1", "s2"])
+@pytest.mark.parametrize("stage", PROB_STAGES)
 def test_prob_stage_bf16_inputs(stage):
     B, K, V = 16, 4, 32000
     x = make_spec_inputs(B, K, V, lam=0.5, seed=5)
     q, p = x.q.bfloat16(), x.p.bfloat16()
     ua, us = uniforms32(B, K, seed=6)
     ref = reference_chain_sampling(x.cand_ids, q.double(), p.double(), ua.double(), us.double())
-    fn = kernels.s1_eager if stage == "s1" else kernels.s2_lazy
+    fn = prob_fn(stage)
     assert_matches(*fn(x.cand_ids, q, p, ua, us), ref, B)
 
 
-@pytest.mark.parametrize("stage", ["s1", "s2"])
+@pytest.mark.parametrize("stage", PROB_STAGES)
 def test_zero_target_prob_candidate_is_rejected_and_corrected(stage):
     N = 1000
     p = torch.tensor([[0.0, 0.5, 0.5], [0.2, 0.3, 0.5]], device="cuda").expand(N, 2, 3).contiguous()
     q = torch.tensor([[0.5, 0.5, 0.0]], device="cuda").expand(N, 1, 3).contiguous()
     cand = torch.zeros(N, 1, dtype=torch.long, device="cuda")
-    fn = kernels.s1_eager if stage == "s1" else kernels.s2_lazy
+    fn = prob_fn(stage)
     out, acc_len = fn(cand, q, p, seed=1)
     assert (acc_len == 0).all() and (out[:, 0] == 2).all() and (out[:, 1] == -1).all()
 
 
-def test_s1_repeated_calls_reset_counter():
+@pytest.mark.parametrize("stage", ["s1", "s3"])
+def test_last_block_counter_resets_between_calls(stage):
     # last-block 카운터가 매 호출 끝에 0으로 돌아가야 다음 호출이 올바르다.
     B, K, V = 8, 4, 4096
     x = make_spec_inputs(B, K, V, lam=0.5, seed=9)
     ua, us = uniforms32(B, K, seed=10)
-    first = kernels.s1_eager(x.cand_ids, x.q, x.p, ua, us)[0]
+    fn = prob_fn(stage)
+    first = fn(x.cand_ids, x.q, x.p, ua, us)[0]
     for _ in range(5):
-        torch.testing.assert_close(kernels.s1_eager(x.cand_ids, x.q, x.p, ua, us)[0], first)
+        torch.testing.assert_close(fn(x.cand_ids, x.q, x.p, ua, us)[0], first)
+
+
+@pytest.mark.parametrize("B,V,vec", [(1, 151936, True), (4, 32000, True), (16, 1001, False), (3, 1001, True)])
+@pytest.mark.parametrize("G", [1, 2, 7, 64, 1024])
+def test_s3_row_split_variants_agree(B, V, vec, G):
+    # G=1은 S2와 같은 단일 block, 큰 G는 구간이 VEC 몇 개뿐인 경우(G는 block·V/VEC로 잘린다)까지 확인한다.
+    K = 4
+    x = make_spec_inputs(B * 64, K, V, lam=0.7, seed=G + V)
+    ua, us = uniforms32(B * 64, K, seed=G)
+    ref = reference_chain_sampling(x.cand_ids, x.q, x.p, ua.double(), us.double())
+    out, acc_len = kernels.s3_multiblock(x.cand_ids, x.q, x.p, ua, us, block=1024, vec=vec, row_split=G)
+    assert_matches(out, acc_len, ref, B * 64)
+
+
+def test_s3_bonus_path_with_split():
+    # 전부 수락(λ=0) → bonus 행 p_K를 G개 구간으로 나눠 샘플링
+    B, K, V = 8, 4, 151936
+    x = make_spec_inputs(B, K, V, lam=0.0, seed=17)
+    ua, us = uniforms32(B, K, seed=18)
+    ref = reference_chain_sampling(x.cand_ids, x.q, x.p, ua.double() * 0.999, us.double())
+    out, acc_len = kernels.s3_multiblock(x.cand_ids, x.q, x.p, ua * 0.999, us, row_split=37)
+    assert (acc_len == K).all()
+    assert_matches(out, acc_len, ref, B)
 
 
 # ------------------------------------------------------------ S4: logits → tokens
