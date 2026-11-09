@@ -1,0 +1,61 @@
+{
+  "collected_at": "2026-11-09T15:26:08+0900",
+  "host": "n01",
+  "slurm_job_id": "287901",
+  "cuda_visible_devices": "0",
+  "os": "Linux-5.15.0-139-generic-x86_64-with-glibc2.31",
+  "python": "3.11.18",
+  "git": {
+    "sha": "aaa54c48d4b459606f223e97ad46d5769eaae43a",
+    "dirty": true
+  },
+  "torch": {
+    "version": "2.8.0+cu128",
+    "cuda_runtime": "12.8",
+    "cudnn": 91002,
+    "cuda_available": true
+  },
+  "nvcc": "Build cuda_12.8.r12.8/compiler.35583870_0",
+  "nvcc_path": "/data3/myeongseopkim/.conda/envs/specsamp/bin/nvcc",
+  "cuda_home": "/data3/myeongseopkim/.conda/envs/specsamp",
+  "torch_cuda_arch_list": "8.6;12.0",
+  "packages": {
+    "torch": "2.8.0+cu128",
+    "numpy": "2.4.6",
+    "scipy": "1.17.1",
+    "pandas": "3.1.0",
+    "transformers": "5.22.1",
+    "triton": "3.4.0",
+    "flashinfer-python": "0.7.2.post1",
+    "vllm": null
+  },
+  "gpus": [
+    {
+      "index": 0,
+      "name": "NVIDIA RTX A6000",
+      "uuid": "GPU-b2caa95b-a4e1-3a23-e5f1-f3744f6f3197",
+      "compute_capability": "8.6",
+      "sm_count": 84,
+      "total_memory_bytes": 51033931776,
+      "l2_cache_bytes": 6291456,
+      "nvidia_smi": {
+        "name": "NVIDIA RTX A6000",
+        "driver_version": "550.127.05",
+        "memory.total": "49140",
+        "clocks.sm": "1800",
+        "clocks.mem": "8000",
+        "clocks.max.sm": "2100",
+        "clocks.max.mem": "8001",
+        "temperature.gpu": "38",
+        "power.limit": "300.00",
+        "utilization.gpu": "0",
+        "memory.used": "4"
+      }
+    }
+  ],
+  "profiling": {
+    "RmProfilingAdminOnly": "1",
+    "nsys": null,
+    "ncu": "/data3/myeongseopkim/.conda/envs/specsamp/bin/ncu"
+  }
+}
