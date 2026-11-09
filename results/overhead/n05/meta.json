@@ -1,0 +1,10 @@
+{
+  "host": "n05",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "torch": "2.8.0+cu128",
+  "git_sha": "aaa54c48d4b459606f223e97ad46d5769eaae43a",
+  "git_dirty": true,
+  "time": "2026-11-09T15:34:07+0900",
+  "min_bytes": 0.0,
+  "repeat": 200
+}
