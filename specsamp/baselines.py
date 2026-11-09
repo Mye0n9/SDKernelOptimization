@@ -85,9 +85,65 @@ def prepare_wagner(cand_ids, q, p) -> Run:
     return run
 
 
+def _kernels():
+    from specsamp import kernels  # CUDA extension JIT 빌드는 처음 쓸 때만
+    return kernels
+
+
 SAMPLERS: dict[str, Callable[..., Run]] = {
     "reference": prepare_reference,
     "flashinfer": prepare_flashinfer,
     "vllm": prepare_vllm,
     "wagner": prepare_wagner,
+    "s1": lambda cand_ids, q, p: _kernels().prepare_s1(cand_ids, q, p),
+    "s2": lambda cand_ids, q, p: _kernels().prepare_s2(cand_ids, q, p),
+}
+
+
+# ------------------------------------------------------------ logits -> tokens (측정 단위 B)
+# prepare(cand_ids [B,K], draft_logits [B,K,V], target_logits [B,K+1,V]) -> run(generator).
+# 확률 기반 sampler는 측정 구간 안에서 FP32 softmax를 먼저 계산한다(share_map의 T_softmax와 같은 연산).
+
+
+def _softmax_probs(d_logits, t_logits, dtype=torch.float32):
+    return torch.softmax(d_logits.to(dtype), -1), torch.softmax(t_logits.to(dtype), -1)
+
+
+def prepare_reference_logits(cand_ids, d_logits, t_logits) -> Run:
+    q, p = _softmax_probs(d_logits, t_logits, torch.float64)
+    return prepare_reference(cand_ids, q, p)
+
+
+def prepare_flashinfer_logits(cand_ids, d_logits, t_logits) -> Run:
+    import flashinfer
+
+    cand32 = cand_ids.to(torch.int32)
+
+    def run(generator=None):
+        q, p = _softmax_probs(d_logits, t_logits)
+        out, _, _ = flashinfer.sampling.chain_speculative_sampling(q, cand32, p, generator=generator)
+        return out
+
+    return run
+
+
+def prepare_vllm_logits(cand_ids, d_logits, t_logits) -> Run:
+    B, K, V = d_logits.shape
+    draft_ids = cand_ids.reshape(-1).to(torch.int32)
+    cu = torch.arange(1, B + 1, device=cand_ids.device, dtype=torch.int32) * K
+
+    def run(generator=None):
+        q, p = _softmax_probs(d_logits, t_logits)
+        x = VllmInputs(draft_token_ids=draft_ids, cu_num_draft_tokens=cu, draft_probs=q.view(B * K, V),
+                       target_probs=p[:, :K].reshape(B * K, V), bonus_probs=p[:, K], K=K)
+        return vllm_rejection_sample(x, generator=generator)
+
+    return run
+
+
+LOGIT_SAMPLERS: dict[str, Callable[..., Run]] = {
+    "reference": prepare_reference_logits,
+    "softmax+flashinfer": prepare_flashinfer_logits,
+    "softmax+vllm": prepare_vllm_logits,
+    "s4": lambda cand_ids, d, t: _kernels().prepare_s4(cand_ids, d, t),
 }
