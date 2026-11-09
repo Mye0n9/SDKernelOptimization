@@ -29,59 +29,12 @@ from bench.harness import run_meta
 from bench.p1_trace import short_kernel_name
 from specsamp import kernels
 from specsamp.baselines import LOGIT_SAMPLERS, SAMPLERS
-from specsamp.vllm_port import VllmInputs, vllm_rejection_sample
+from bench.graphable import FIXED, capture
 
 ROOT = Path(__file__).resolve().parents[1]
 REPEAT = 200  # 시간 측정 호출 수
 PROFILE_CALLS = 20
 
-
-# ------------------------------------------------------------ 고정 seed 호출 (graph capture 가능)
-
-def _fi(cand, q, p):
-    import flashinfer
-    c32 = cand.int()
-    return lambda: flashinfer.sampling.chain_speculative_sampling(q, c32, p, seed=0, offset=0)[0]
-
-
-def _vllm(cand, q, p):
-    x = VllmInputs.from_chain(cand, q, p)
-    return lambda: vllm_rejection_sample(x, generator=None)
-
-
-def _softmax(fn):
-    def prep(cand, d, t):
-        def call():
-            return fn(cand, torch.softmax(d.float(), -1), torch.softmax(t.float(), -1))
-        return call
-    return prep
-
-
-def _fi_logits(cand, d, t):
-    import flashinfer
-    c32 = cand.int()
-    return lambda: flashinfer.sampling.chain_speculative_sampling(
-        torch.softmax(d.float(), -1), c32, torch.softmax(t.float(), -1), seed=0, offset=0)[0]
-
-
-def _vllm_logits(cand, d, t):
-    B, K, V = d.shape
-    ids = cand.reshape(-1).int()
-    cu = torch.arange(1, B + 1, device=cand.device, dtype=torch.int32) * K
-
-    def call():
-        q, p = torch.softmax(d.float(), -1), torch.softmax(t.float(), -1)
-        return vllm_rejection_sample(VllmInputs(ids, cu, q.view(B * K, V), p[:, :K].reshape(B * K, V), p[:, K], K))
-    return call
-
-
-FIXED = {
-    "A": {"flashinfer": _fi, "vllm": _vllm,
-          "s1": lambda c, q, p: lambda: kernels.s1_eager(c, q, p, seed=0, offset=0)[0],
-          "s2": lambda c, q, p: lambda: kernels.s2_lazy(c, q, p, seed=0, offset=0)[0]},
-    "B": {"softmax+flashinfer": _fi_logits, "softmax+vllm": _vllm_logits,
-          "s4": lambda c, d, t: lambda: kernels.s4_logits(c, d, t, seed=0, offset=0)[0]},
-}
 EAGER = {"A": SAMPLERS, "B": LOGIT_SAMPLERS}
 
 
@@ -109,28 +62,6 @@ def host_us(calls) -> float:
     t1 = time.perf_counter()
     torch.cuda.synchronize()
     return (t1 - t0) * 1e6 / REPEAT
-
-
-def graph_calls(calls):
-    """호출마다 CUDA Graph 하나. 실패하면 (None, 오류 문자열)."""
-    graphs = []
-    try:
-        s = torch.cuda.Stream()
-        s.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(s):
-            for c in calls[:3]:
-                c()
-        torch.cuda.current_stream().wait_stream(s)
-        torch.cuda.synchronize()
-        for c in calls:
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g):
-                c()
-            graphs.append(g)
-    except Exception as ex:  # noqa: BLE001 — capture 불가 사유를 결과에 남긴다
-        torch.cuda.synchronize()
-        return None, f"{type(ex).__name__}: {str(ex).splitlines()[0][:120]}"
-    return [g.replay for g in graphs], ""
 
 
 def kernel_profile(calls):
@@ -180,7 +111,7 @@ def run_condition(unit, B, K, V, writer, kern_rows):
         row["kernel_us"] = sum(v["us"] for v in kern.values())
         row["kernels"] = sum(v["calls"] for v in kern.values())
         row["host_syncs"] = syncs
-        graphs, err = graph_calls(fixed)
+        graphs, err = capture(fixed, share_pool=False)
         row["graph_us"] = events_us(graphs) if graphs else float("nan")
         row["graph_error"] = err
         del graphs
