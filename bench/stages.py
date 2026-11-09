@@ -256,7 +256,7 @@ def merge(root: Path, tag: str, kind: str = "compare"):
         vals = list(by.values())
         print(f"  {unit} {strat:>26s} " + " ".join(f"{k}={v:.1f}" for k, v in sorted(by.items()))
               + f"  spread={max(vals) / min(vals):.3f}")
-    print(f"merged {len(lines)} rows -> {root / f'{tag}compare_summary.csv'}")
+    print(f"merged {len(lines)} rows -> {root / f'{tag}{kind}_summary.csv'}")
 
 
 def main():
