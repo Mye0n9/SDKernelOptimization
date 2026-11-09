@@ -97,6 +97,7 @@ SAMPLERS: dict[str, Callable[..., Run]] = {
     "wagner": prepare_wagner,
     "s1": lambda cand_ids, q, p: _kernels().prepare_s1(cand_ids, q, p),
     "s2": lambda cand_ids, q, p: _kernels().prepare_s2(cand_ids, q, p),
+    "s3": lambda cand_ids, q, p: _kernels().prepare_s3(cand_ids, q, p),
 }
 
 

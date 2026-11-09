@@ -1,4 +1,4 @@
-"""S1 fused eager / S2 lazy / S4 logits-fused CUDA 커널의 Python 인터페이스 (proposal_final §2).
+"""S1 fused eager / S2 lazy / S3 multi-block lazy / S4 logits-fused CUDA 커널의 Python 인터페이스 (proposal_final §2).
 
 반환값은 (out_tokens [B,K+1] int64, accepted_len [B] int32). out_tokens 형식은 reference와 같다.
 
@@ -10,6 +10,7 @@
 튜닝 인자(hyperparameter)
 - block: thread block 크기 {128, 256, 512, 1024}
 - vec: 16-byte vectorized load 사용 여부 (V가 4(fp32)/8(bf16)로 나누어떨어질 때만 적용)
+- row_split (S3): 거부 행 하나를 몇 개 block으로 나눌지(G <= block). None이면 SM 수 기반 자동 선택.
 - lse_split (S4): 행 하나의 LSE를 몇 개 block으로 나눌지(G). None이면 SM 수 기반 자동 선택.
 """
 from __future__ import annotations
@@ -24,7 +25,8 @@ from torch.utils.cpp_extension import load
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "csrc" / "specsamp"
 OFFSET_STRIDE = 64
-DEFAULT_BLOCK = {"s1": 1024, "s2": 1024, "s4": 1024}  # n03 sweep (B∈{1,16,64}, K=8, V=151936)
+DEFAULT_BLOCK = {"s1": 1024, "s2": 1024, "s4": 1024,  # n03 sweep (B∈{1,16,64}, K=8, V=151936)
+                 "s3": 256}  # n05 percall sweep (B∈{1,4,16,64}, K=8, V∈{32000,151936}, cold/warm)
 
 
 @lru_cache(maxsize=1)
@@ -84,6 +86,26 @@ def auto_lse_split(B: int, K: int, V: int, device, *, block: int = DEFAULT_BLOCK
     return max(1, min(g, V // max(min_chunk, block)))
 
 
+def auto_row_split(B: int, V: int, device, *, block: int = DEFAULT_BLOCK["s3"], waves: float = 4.0,
+                   g_min: int = 16, g_max: int = 128, min_chunk: int = 256) -> int:
+    """S3의 G 기본값: B·G ≈ SM 수 × waves, G ∈ [g_min, g_max], 구간당 원소 >= min_chunk, G <= block.
+
+    n05 sweep에서 조건별 최적 G는 B=1: 64–256, B=4: 32–128, B=16: 32, B=64: 16–32였다.
+    전체 block 수가 SM 수의 여러 배일 때 빨랐다(SM당 여러 block으로 DRAM 지연을 숨긴다).
+    """
+    sms = _num_sms(torch.device(device).index or 0)
+    g = min(max(math.ceil(waves * sms / B), g_min), g_max)
+    return max(1, min(g, V // min_chunk, block))
+
+
+def s3_multiblock(cand_ids, q, p, u_accept=None, u_sample=None, *, seed: int = 0, offset: int = 0,
+                  block: int = DEFAULT_BLOCK["s3"], vec: bool = True, row_split: int | None = None):
+    B, K, V = q.shape
+    G = row_split or auto_row_split(B, V, q.device, block=block)
+    ua, us = _uniforms(u_accept, u_sample)
+    return tuple(ext().s3_multiblock(cand_ids, q, p, ua, us, seed, offset, _counter(q.device, B), block, vec, G))
+
+
 def s4_logits(cand_ids, draft_logits, target_logits, u_accept=None, u_sample=None, *, seed: int = 0,
               offset: int = 0, block: int = DEFAULT_BLOCK["s4"], vec: bool = True,
               lse_split: int | None = None, return_lse: bool = False):
@@ -129,4 +151,5 @@ def _prepare(fn, **kw):
 
 prepare_s1 = _prepare(s1_eager)
 prepare_s2 = _prepare(s2_lazy)
+prepare_s3 = _prepare(s3_multiblock)
 prepare_s4 = _prepare(s4_logits)  # (cand_ids, draft_logits, target_logits)

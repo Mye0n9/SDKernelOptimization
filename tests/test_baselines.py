@@ -42,6 +42,7 @@ def draw(sampler, p_rows, q_rows, N: int, batch: int, seed: int):
     ("wagner", 4_000, 1, 0.05),
     ("s1", 200_000, 50_000, 0.008),  # batch를 나눠 Philox offset 전진도 확인
     ("s2", 200_000, 50_000, 0.008),
+    ("s3", 200_000, 50_000, 0.008),
 ])
 def test_first_token_distribution(name, N, batch, tol):
     K, V = 3, 6
