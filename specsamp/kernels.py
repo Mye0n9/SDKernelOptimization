@@ -1,0 +1,132 @@
+"""S1 fused eager / S2 lazy / S4 logits-fused CUDA 커널의 Python 인터페이스 (proposal_final §2).
+
+반환값은 (out_tokens [B,K+1] int64, accepted_len [B] int32). out_tokens 형식은 reference와 같다.
+
+난수
+- u_accept [B,K], u_sample [B]를 넘기면 그 값을 쓴다(fp32로 변환). reference와 token 단위로 대조할 때 쓴다.
+- 넘기지 않으면 커널 내부 Philox(seed, offset)를 쓴다. 측정 시 별도 RNG kernel launch가 없다.
+  한 호출은 요청마다 offset 기준 64개 슬롯을 쓰므로, 연속 호출은 offset을 64씩 늘려야 한다.
+
+튜닝 인자(hyperparameter)
+- block: thread block 크기 {128, 256, 512, 1024}
+- vec: 16-byte vectorized load 사용 여부 (V가 4(fp32)/8(bf16)로 나누어떨어질 때만 적용)
+- lse_split (S4): 행 하나의 LSE를 몇 개 block으로 나눌지(G). None이면 SM 수 기반 자동 선택.
+"""
+from __future__ import annotations
+
+import math
+from functools import lru_cache
+from pathlib import Path
+
+import torch
+from torch.utils.cpp_extension import load
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "csrc" / "specsamp"
+OFFSET_STRIDE = 64
+DEFAULT_BLOCK = {"s1": 1024, "s2": 1024, "s4": 1024}  # n03 sweep (B∈{1,16,64}, K=8, V=151936)
+
+
+@lru_cache(maxsize=1)
+def ext():
+    return load(name="specsamp_kernels", sources=[str(SRC / "kernels.cu")],
+                extra_include_paths=[str(SRC)],
+                extra_cuda_cflags=["-O3", "-lineinfo", "--expt-relaxed-constexpr"],
+                verbose=False)
+
+
+_COUNTERS: dict[torch.device, torch.Tensor] = {}
+
+
+def _counter(device: torch.device, n: int) -> torch.Tensor:
+    """last-block 패턴용 요청별 카운터. 0으로 시작하고 커널이 끝에서 0으로 되돌린다.
+
+    같은 장치의 여러 stream에서 동시에 실행하면 공유되므로 안전하지 않다.
+    """
+    device = torch.device(device)
+    c = _COUNTERS.get(device)
+    if c is None or c.numel() < n:
+        c = torch.zeros(max(n, 1024), dtype=torch.int32, device=device)
+        _COUNTERS[device] = c
+    return c
+
+
+def _uniforms(u_accept, u_sample):
+    if u_accept is None:
+        return None, None
+    return u_accept.float().contiguous(), u_sample.float().contiguous()
+
+
+def s1_eager(cand_ids, q, p, u_accept=None, u_sample=None, *, seed: int = 0, offset: int = 0,
+             block: int = DEFAULT_BLOCK["s1"], vec: bool = True):
+    ua, us = _uniforms(u_accept, u_sample)
+    return tuple(ext().s1_eager(cand_ids, q, p, ua, us, seed, offset,
+                                _counter(q.device, cand_ids.shape[0]), block, vec))
+
+
+def s2_lazy(cand_ids, q, p, u_accept=None, u_sample=None, *, seed: int = 0, offset: int = 0,
+            block: int = DEFAULT_BLOCK["s2"], vec: bool = True):
+    ua, us = _uniforms(u_accept, u_sample)
+    return tuple(ext().s2_lazy(cand_ids, q, p, ua, us, seed, offset, block, vec))
+
+
+@lru_cache(maxsize=None)
+def _num_sms(index: int) -> int:
+    return torch.cuda.get_device_properties(index).multi_processor_count
+
+
+def auto_lse_split(B: int, K: int, V: int, device, *, block: int = DEFAULT_BLOCK["s4"],
+                   waves: float = 2.0, min_chunk: int = 16384) -> int:
+    """S4의 G 기본값: 전체 block 수가 SM 수의 `waves`배가 되도록 하되 block당 원소가 min_chunk 이상."""
+    sms = _num_sms(torch.device(device).index or 0)
+    rows = B * (2 * K + 1)
+    g = math.ceil(waves * sms / rows)
+    return max(1, min(g, V // max(min_chunk, block)))
+
+
+def s4_logits(cand_ids, draft_logits, target_logits, u_accept=None, u_sample=None, *, seed: int = 0,
+              offset: int = 0, block: int = DEFAULT_BLOCK["s4"], vec: bool = True,
+              lse_split: int | None = None, return_lse: bool = False):
+    B, K, V = draft_logits.shape
+    G = lse_split or auto_lse_split(B, K, V, draft_logits.device, block=block)
+    ua, us = _uniforms(u_accept, u_sample)
+    return tuple(ext().s4_logits(cand_ids, draft_logits, target_logits, ua, us, seed, offset,
+                                 _counter(draft_logits.device, B), block, vec, G, return_lse))
+
+
+# ------------------------------------------------------------ baselines.SAMPLERS 형식
+
+
+class _Rng:
+    """generator에서 (seed, offset)을 얻는다. CUDA generator는 offset을 직접 전진시켜 GPU 동기화를 피한다."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, generator: torch.Generator | None) -> tuple[int, int]:
+        if generator is None:
+            self.calls += 1
+            return 0, (self.calls - 1) * OFFSET_STRIDE
+        if generator.device.type == "cuda":
+            off = generator.get_offset()
+            generator.set_offset(off + OFFSET_STRIDE)
+            return generator.initial_seed(), off
+        return int(torch.randint(0, 2**62, (1,), generator=generator)), 0
+
+
+def _prepare(fn, **kw):
+    def prepare(cand_ids, q, p):
+        rng = _Rng()
+
+        def run(generator=None):
+            seed, offset = rng(generator)
+            return fn(cand_ids, q, p, seed=seed, offset=offset, **kw)[0]
+
+        return run
+
+    return prepare
+
+
+prepare_s1 = _prepare(s1_eager)
+prepare_s2 = _prepare(s2_lazy)
+prepare_s4 = _prepare(s4_logits)  # (cand_ids, draft_logits, target_logits)

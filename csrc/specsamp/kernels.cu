@@ -1,0 +1,341 @@
+// S1 fused eager, S2 lazy, S4 logits-fused chain speculative sampling (proposal_final §2).
+//
+// 공통 입출력
+//   cand      [B,K]    int64  q에서 샘플링된 후보
+//   S1/S2: q  [B,K,V], p [B,K+1,V]  확률 (fp32 또는 bf16)
+//   S4:    d  [B,K,V], t [B,K+1,V]  logits (bf16 또는 fp32), temperature 1
+//   out       [B,K+1]  int64  확정 토큰, 사용하지 않는 자리는 -1
+//   acc_len   [B]      int32  수락된 후보 수
+// 난수: u_accept [B,K], u_sample [B] (fp32)가 주어지면 그대로 쓰고, 아니면 커널 내부 Philox(seed, offset).
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <torch/extension.h>
+
+#include "common.cuh"
+
+namespace specsamp {
+
+constexpr int kMaxK = 32;  // warp 하나로 수락 chain을 판정한다
+
+// ============================================================== S1 fused eager
+// grid (K+1, B). block (i, b)는 위치 i의 보정 토큰(i<K) 또는 bonus 토큰(i=K)을 미리 뽑는다.
+// 각 요청에서 마지막으로 끝난 block이 수락 길이를 정하고 출력한다(추가 kernel, CPU 동기화 없음).
+template <int BLOCK, int VEC, typename T>
+__global__ void __launch_bounds__(BLOCK) s1_eager_kernel(const int64_t* __restrict__ cand, const T* __restrict__ q,
+                                                         const T* __restrict__ p, Uniforms U, int K, int64_t V,
+                                                         int64_t* ws_tok, int* ws_acc, unsigned* counter,
+                                                         int64_t* out, int* acc_len) {
+  __shared__ SampleSmem sm;
+  __shared__ bool is_last;
+  const int i = blockIdx.x;
+  const int64_t b = blockIdx.y;
+  const float u = U.sample(b);
+  const T* prow = p + (b * (K + 1) + i) * V;
+
+  int64_t tok;
+  if (i < K) {
+    const T* qrow = q + (b * K + i) * V;
+    tok = sample_residual<BLOCK, VEC>(ResidW<T, VEC>{prow, qrow}, ProbW<T, VEC>{prow}, V, u, sm);
+    if (threadIdx.x == 0) {
+      const int64_t x = cand[b * K + i];
+      ws_acc[b * K + i] = U.accept(b, i) * to_f(qrow[x]) < to_f(prow[x]);
+    }
+  } else {
+    tok = sample_prob<BLOCK, VEC>(ProbW<T, VEC>{prow}, V, u, sm);
+  }
+
+  if (threadIdx.x == 0) {
+    ws_tok[b * (K + 1) + i] = tok;
+    __threadfence();
+    is_last = atomicAdd(&counter[b], 1u) == (unsigned)K;
+  }
+  __syncthreads();
+  if (is_last && threadIdx.x == 0) {
+    __threadfence();
+    int j = K;
+    for (int k = 0; k < K; ++k)
+      if (!__ldcg(&ws_acc[b * K + k])) { j = k; break; }
+    write_output(cand, b, K, j, __ldcg(&ws_tok[b * (K + 1) + j]), out, acc_len);
+    counter[b] = 0;  // 다음 호출을 위해 재설정
+  }
+}
+
+// ============================================================== S2 lazy
+// grid (B). 수락 판정을 먼저 하고, 거부 행(또는 bonus 행) 하나만 읽는다.
+template <int BLOCK, int VEC, typename T>
+__global__ void __launch_bounds__(BLOCK) s2_lazy_kernel(const int64_t* __restrict__ cand, const T* __restrict__ q,
+                                                        const T* __restrict__ p, Uniforms U, int K, int64_t V,
+                                                        int64_t* out, int* acc_len) {
+  __shared__ SampleSmem sm;
+  __shared__ int s_j;
+  const int64_t b = blockIdx.x;
+  if (threadIdx.x < kWarp) {
+    const int lane = threadIdx.x;
+    bool rej = false;
+    if (lane < K) {
+      const int64_t x = cand[b * K + lane];
+      const float qx = to_f(q[(b * K + lane) * V + x]);
+      const float px = to_f(p[(b * (K + 1) + lane) * V + x]);
+      rej = !(U.accept(b, lane) * qx < px);
+    }
+    const unsigned m = __ballot_sync(kFull, rej);
+    if (lane == 0) s_j = m ? __ffs(m) - 1 : K;
+  }
+  __syncthreads();
+  const int j = s_j;
+  const float u = U.sample(b);
+  const T* prow = p + (b * (K + 1) + j) * V;
+  int64_t tok;
+  if (j < K) {
+    tok = sample_residual<BLOCK, VEC>(ResidW<T, VEC>{prow, q + (b * K + j) * V}, ProbW<T, VEC>{prow}, V, u, sm);
+  } else {
+    tok = sample_prob<BLOCK, VEC>(ProbW<T, VEC>{prow}, V, u, sm);
+  }
+  if (threadIdx.x == 0) write_output(cand, b, K, j, tok, out, acc_len);
+}
+
+// ============================================================== S4 logits-fused
+// 1D grid B * R * G, R = 2K+1 (target 행 K+1개, draft 행 K개), G = 행당 분할 수.
+// 1) 각 block이 한 행의 V/G 구간에서 online softmax (max, sum-exp) 부분값을 workspace에 쓴다.
+// 2) 요청 b의 R*G개 block 중 마지막 block이 부분값을 합쳐 LSE를 만들고,
+//    log-domain 수락 판정 → 거부 행(또는 bonus 행)에서 확률을 즉석 계산해 lazy 샘플링한다.
+// FP32 확률 텐서는 만들지 않는다. 읽는 양: 모든 행 1회 + 거부/bonus 행 2~4회(reduce, scan).
+template <int BLOCK, int VEC, typename T>
+__global__ void __launch_bounds__(BLOCK) s4_logits_kernel(const int64_t* __restrict__ cand, const T* __restrict__ d,
+                                                          const T* __restrict__ t, Uniforms U, int K, int64_t V,
+                                                          int G, int64_t chunk, float2* ws_ms, unsigned* counter,
+                                                          int64_t* out, int* acc_len, float* lse_out) {
+  __shared__ SampleSmem sm;
+  __shared__ float2 ms_smem[kWarp];
+  __shared__ float s_lse[2 * kMaxK + 1];
+  __shared__ bool is_last;
+  __shared__ int s_j;
+  const int R = 2 * K + 1;
+  const int g = blockIdx.x % G;
+  const int r = (blockIdx.x / G) % R;
+  const int64_t b = blockIdx.x / ((int64_t)G * R);
+  const T* row = r <= K ? t + (b * (K + 1) + r) * V : d + (b * K + (r - K - 1)) * V;
+
+  // ---- phase 1: 부분 (max, sum-exp)
+  const int64_t lo = (int64_t)g * chunk, hi = min(V, lo + chunk);
+  float m = -INFINITY, s = 0.f;
+  for (int64_t i = lo + (int64_t)threadIdx.x * VEC; i < hi; i += (int64_t)BLOCK * VEC) {
+    float x[VEC];
+    load_vec<T, VEC>(row + i, x);
+    float mx = x[0];
+#pragma unroll
+    for (int k = 1; k < VEC; ++k) mx = fmaxf(mx, x[k]);
+    const float mn = fmaxf(m, mx);
+    if (mn == -INFINITY) continue;
+    float acc = 0.f;
+#pragma unroll
+    for (int k = 0; k < VEC; ++k) acc += __expf(x[k] - mn);
+    s = s * __expf(m - mn) + acc;
+    m = mn;
+  }
+  block_ms<BLOCK>(m, s, ms_smem);
+  if (threadIdx.x == 0) {
+    ws_ms[(b * R + r) * G + g] = make_float2(m, s);
+    __threadfence();
+    is_last = atomicAdd(&counter[b], 1u) == (unsigned)(R * G - 1);
+  }
+  __syncthreads();
+  if (!is_last) return;
+  __threadfence();
+
+  // ---- phase 2: LSE 합치기
+  for (int rr = threadIdx.x; rr < R; rr += BLOCK) {
+    float mm = -INFINITY, ss = 0.f;
+    for (int gg = 0; gg < G; ++gg) {
+      const float2 v = __ldcg(&ws_ms[(b * R + rr) * G + gg]);
+      ms_combine(mm, ss, v.x, v.y);
+    }
+    s_lse[rr] = mm + __logf(ss);
+    if (lse_out) lse_out[b * R + rr] = s_lse[rr];
+  }
+  __syncthreads();
+
+  // ---- phase 3: 수락 판정 (log-domain): u < exp(log p(x) - log q(x))
+  if (threadIdx.x < kWarp) {
+    const int lane = threadIdx.x;
+    bool rej = false;
+    if (lane < K) {
+      const int64_t x = cand[b * K + lane];
+      const float lp = to_f(t[(b * (K + 1) + lane) * V + x]) - s_lse[lane];
+      const float lq = to_f(d[(b * K + lane) * V + x]) - s_lse[K + 1 + lane];
+      rej = !(U.accept(b, lane) < expf(lp - lq));
+    }
+    const unsigned msk = __ballot_sync(kFull, rej);
+    if (lane == 0) s_j = msk ? __ffs(msk) - 1 : K;
+  }
+  __syncthreads();
+
+  // ---- phase 4: lazy 보정/bonus 샘플링 (확률 즉석 계산)
+  const int j = s_j;
+  const float u = U.sample(b);
+  const T* trow = t + (b * (K + 1) + j) * V;
+  const LogitProbW<T, VEC> wp{trow, s_lse[j]};
+  int64_t tok;
+  if (j < K) {
+    tok = sample_residual<BLOCK, VEC>(LogitResidW<T, VEC>{trow, d + (b * K + j) * V, s_lse[j], s_lse[K + 1 + j]},
+                                      wp, V, u, sm);
+  } else {
+    tok = sample_prob<BLOCK, VEC>(wp, V, u, sm);
+  }
+  if (threadIdx.x == 0) {
+    write_output(cand, b, K, j, tok, out, acc_len);
+    counter[b] = 0;
+  }
+}
+
+// ============================================================== host
+
+namespace {
+
+void check_common(const torch::Tensor& cand, const torch::Tensor& q, const torch::Tensor& p) {
+  TORCH_CHECK(cand.is_cuda() && q.is_cuda() && p.is_cuda(), "inputs must be CUDA tensors");
+  TORCH_CHECK(cand.dtype() == torch::kInt64, "cand_ids must be int64");
+  TORCH_CHECK(cand.dim() == 2 && q.dim() == 3 && p.dim() == 3, "expected cand [B,K], q [B,K,V], p [B,K+1,V]");
+  TORCH_CHECK(cand.is_contiguous() && q.is_contiguous() && p.is_contiguous(), "inputs must be contiguous");
+  TORCH_CHECK(q.dtype() == p.dtype(), "q and p must share dtype");
+  TORCH_CHECK(q.dtype() == torch::kFloat32 || q.dtype() == torch::kBFloat16, "dtype must be float32 or bfloat16");
+  const auto B = cand.size(0), K = cand.size(1), V = q.size(2);
+  TORCH_CHECK(K >= 1 && K <= kMaxK, "1 <= K <= 32 required");
+  TORCH_CHECK(q.size(0) == B && q.size(1) == K, "q shape mismatch");
+  TORCH_CHECK(p.size(0) == B && p.size(1) == K + 1 && p.size(2) == V, "p shape mismatch");
+}
+
+Uniforms make_uniforms(const c10::optional<torch::Tensor>& ua, const c10::optional<torch::Tensor>& us, int64_t B,
+                       int K, int64_t seed, int64_t offset) {
+  Uniforms U{nullptr, nullptr, (uint64_t)seed, (uint64_t)offset, K};
+  TORCH_CHECK(ua.has_value() == us.has_value(), "give both u_accept and u_sample, or neither");
+  if (ua.has_value()) {
+    TORCH_CHECK(ua->is_cuda() && ua->dtype() == torch::kFloat32 && ua->is_contiguous() && ua->numel() == B * K,
+                "u_accept must be contiguous float32 CUDA [B,K]");
+    TORCH_CHECK(us->is_cuda() && us->dtype() == torch::kFloat32 && us->is_contiguous() && us->numel() == B,
+                "u_sample must be contiguous float32 CUDA [B]");
+    U.u_accept = ua->data_ptr<float>();
+    U.u_sample = us->data_ptr<float>();
+  }
+  return U;
+}
+
+void check_counter(const torch::Tensor& c, int64_t B) {
+  TORCH_CHECK(c.is_cuda() && c.dtype() == torch::kInt32 && c.is_contiguous() && c.numel() >= B,
+              "counter must be a zero-initialized int32 CUDA tensor with >= B entries");
+}
+
+// 16-byte vector 폭. V가 나누어떨어지지 않으면 scalar(1).
+int vec_width(const torch::Tensor& x, bool vec) {
+  const int w = 16 / (int)x.element_size();
+  return (vec && x.size(2) % w == 0) ? w : 1;
+}
+
+}  // namespace
+
+// BLOCK ∈ {128,256,512,1024} × VEC ∈ {full,1} × dtype 디스패치
+#define SS_DISPATCH_BLOCK(block, ...)                         \
+  switch (block) {                                            \
+    case 128: { constexpr int BLOCK = 128; __VA_ARGS__; break; } \
+    case 256: { constexpr int BLOCK = 256; __VA_ARGS__; break; } \
+    case 512: { constexpr int BLOCK = 512; __VA_ARGS__; break; } \
+    case 1024: { constexpr int BLOCK = 1024; __VA_ARGS__; break; } \
+    default: TORCH_CHECK(false, "block must be one of 128, 256, 512, 1024"); \
+  }
+
+#define SS_DISPATCH_TYPE_VEC(tensor, vecw, ...)                                         \
+  if ((tensor).dtype() == torch::kFloat32) {                                            \
+    using T = float;                                                                    \
+    if (vecw == 4) { constexpr int VEC = 4; __VA_ARGS__; }                              \
+    else { constexpr int VEC = 1; __VA_ARGS__; }                                        \
+  } else {                                                                              \
+    using T = __nv_bfloat16;                                                            \
+    if (vecw == 8) { constexpr int VEC = 8; __VA_ARGS__; }                              \
+    else { constexpr int VEC = 1; __VA_ARGS__; }                                        \
+  }
+
+std::vector<torch::Tensor> s1_eager(torch::Tensor cand, torch::Tensor q, torch::Tensor p,
+                                    c10::optional<torch::Tensor> u_accept, c10::optional<torch::Tensor> u_sample,
+                                    int64_t seed, int64_t offset, torch::Tensor counter, int64_t block, bool vec) {
+  check_common(cand, q, p);
+  const int64_t B = cand.size(0), V = q.size(2);
+  const int K = cand.size(1);
+  check_counter(counter, B);
+  const Uniforms U = make_uniforms(u_accept, u_sample, B, K, seed, offset);
+  auto out = torch::empty({B, K + 1}, cand.options());
+  auto acc_len = torch::empty({B}, cand.options().dtype(torch::kInt32));
+  auto ws_tok = torch::empty({B, K + 1}, cand.options());
+  auto ws_acc = torch::empty({B, K}, cand.options().dtype(torch::kInt32));
+  const int vw = vec_width(q, vec);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const dim3 grid(K + 1, B);
+  SS_DISPATCH_BLOCK(block, SS_DISPATCH_TYPE_VEC(q, vw,
+      s1_eager_kernel<BLOCK, VEC, T><<<grid, BLOCK, 0, stream>>>(
+          cand.data_ptr<int64_t>(), reinterpret_cast<const T*>(q.data_ptr()),
+          reinterpret_cast<const T*>(p.data_ptr()), U, K, V, ws_tok.data_ptr<int64_t>(),
+          ws_acc.data_ptr<int>(), reinterpret_cast<unsigned*>(counter.data_ptr<int>()),
+          out.data_ptr<int64_t>(), acc_len.data_ptr<int>())));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {out, acc_len};
+}
+
+std::vector<torch::Tensor> s2_lazy(torch::Tensor cand, torch::Tensor q, torch::Tensor p,
+                                   c10::optional<torch::Tensor> u_accept, c10::optional<torch::Tensor> u_sample,
+                                   int64_t seed, int64_t offset, int64_t block, bool vec) {
+  check_common(cand, q, p);
+  const int64_t B = cand.size(0), V = q.size(2);
+  const int K = cand.size(1);
+  const Uniforms U = make_uniforms(u_accept, u_sample, B, K, seed, offset);
+  auto out = torch::empty({B, K + 1}, cand.options());
+  auto acc_len = torch::empty({B}, cand.options().dtype(torch::kInt32));
+  const int vw = vec_width(q, vec);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  SS_DISPATCH_BLOCK(block, SS_DISPATCH_TYPE_VEC(q, vw,
+      s2_lazy_kernel<BLOCK, VEC, T><<<B, BLOCK, 0, stream>>>(
+          cand.data_ptr<int64_t>(), reinterpret_cast<const T*>(q.data_ptr()),
+          reinterpret_cast<const T*>(p.data_ptr()), U, K, V, out.data_ptr<int64_t>(), acc_len.data_ptr<int>())));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {out, acc_len};
+}
+
+std::vector<torch::Tensor> s4_logits(torch::Tensor cand, torch::Tensor d, torch::Tensor t,
+                                     c10::optional<torch::Tensor> u_accept, c10::optional<torch::Tensor> u_sample,
+                                     int64_t seed, int64_t offset, torch::Tensor counter, int64_t block, bool vec,
+                                     int64_t G, bool return_lse) {
+  check_common(cand, d, t);
+  const int64_t B = cand.size(0), V = d.size(2);
+  const int K = cand.size(1);
+  const int R = 2 * K + 1;
+  check_counter(counter, B);
+  const Uniforms U = make_uniforms(u_accept, u_sample, B, K, seed, offset);
+  const int vw = vec_width(d, vec);
+  // chunk는 VEC 배수. G가 V/VEC보다 크면 줄인다.
+  G = std::max<int64_t>(1, std::min<int64_t>(G, V / vw));
+  int64_t chunk = (V + G - 1) / G;
+  chunk = (chunk + vw - 1) / vw * vw;
+  G = (V + chunk - 1) / chunk;
+  TORCH_CHECK(B * R * G < (1ll << 31), "grid too large");
+  auto out = torch::empty({B, K + 1}, cand.options());
+  auto acc_len = torch::empty({B}, cand.options().dtype(torch::kInt32));
+  auto ws = torch::empty({B * R * G * 2}, d.options().dtype(torch::kFloat32));
+  auto lse = return_lse ? torch::empty({B, R}, d.options().dtype(torch::kFloat32)) : torch::Tensor();
+  auto stream = at::cuda::getCurrentCUDAStream();
+  SS_DISPATCH_BLOCK(block, SS_DISPATCH_TYPE_VEC(d, vw,
+      s4_logits_kernel<BLOCK, VEC, T><<<(unsigned)(B * R * G), BLOCK, 0, stream>>>(
+          cand.data_ptr<int64_t>(), reinterpret_cast<const T*>(d.data_ptr()),
+          reinterpret_cast<const T*>(t.data_ptr()), U, K, V, (int)G, chunk,
+          reinterpret_cast<float2*>(ws.data_ptr<float>()), reinterpret_cast<unsigned*>(counter.data_ptr<int>()),
+          out.data_ptr<int64_t>(), acc_len.data_ptr<int>(), return_lse ? lse.data_ptr<float>() : nullptr)));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (return_lse) return {out, acc_len, lse};
+  return {out, acc_len};
+}
+
+}  // namespace specsamp
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("s1_eager", &specsamp::s1_eager, "S1 fused eager chain speculative sampling");
+  m.def("s2_lazy", &specsamp::s2_lazy, "S2 lazy chain speculative sampling");
+  m.def("s4_logits", &specsamp::s4_logits, "S4 logits-fused chain speculative sampling");
+  m.def("offset_stride", []() { return (int64_t)specsamp::kOffsetStride; });
+}
