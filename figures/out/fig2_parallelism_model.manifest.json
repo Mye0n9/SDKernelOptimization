@@ -1,0 +1,16 @@
+{
+  "pngDpi": 300,
+  "svgText": "paths",
+  "outputs": {
+    "png": {
+      "path": "fig2_parallelism_model.png",
+      "byteSize": 505063,
+      "sha256": "cdcdc38eff270546306ae02550048d334f1be845179fe7f12b27d4d928c42a40"
+    },
+    "pdf": {
+      "path": "fig2_parallelism_model.pdf",
+      "byteSize": 27135,
+      "sha256": "166b0430061549fd31b4dc68561db979dbeb6c039d84b1095c75f027387c45cd"
+    }
+  }
+}
