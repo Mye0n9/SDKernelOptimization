@@ -23,3 +23,5 @@ dependencies:
       - nvtx
       - transformers
       - accelerate
+      - pyarrow  # bench.spec_workloads: HumanEval / GSM8K parquet
+      - huggingface_hub

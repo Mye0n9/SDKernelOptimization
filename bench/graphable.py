@@ -13,7 +13,7 @@ from __future__ import annotations
 import torch
 
 from specsamp import kernels
-from specsamp.vllm_port import VllmInputs, vllm_rejection_sample
+from specsamp.vllm_port import VllmInputs, vllm_greedy_verify, vllm_rejection_sample
 
 
 def _fi(cand, q, p, seed=0):
@@ -52,6 +52,82 @@ FIXED = {
           "s3": lambda c, q, p, seed=0: lambda: kernels.s3_multiblock(c, q, p, seed=seed, offset=0)[0]},
     "B": {"softmax+flashinfer": _fi_logits, "softmax+vllm": _vllm_logits,
           "s4": lambda c, d, t, seed=0: lambda: kernels.s4_logits(c, d, t, seed=seed, offset=0)[0]},
+}
+
+
+# ------------------------------------------------------------ one-hot draft (n-gram / prompt lookup)
+# 입력: (cand [B,K], p [B,K+1,V]) 또는 (cand, t logits [B,K+1,V]). draft 확률이 없다.
+# - FlashInfer는 draft 확률 텐서가 필요하므로 one-hot q를 호출마다 만든다(엔진이 실제로 치르는 비용).
+# - vLLM은 원본 NO_DRAFT_PROBS 경로(q 없이 처리).
+# - 우리 커널: dense 경로(one-hot q를 만들어 넘김, ablation)와 one-hot 경로(q 없이).
+
+ONEHOT_LOGIT = -1.0e4  # one-hot draft logits: 후보 0, 나머지 -1e4 (exp 하면 0)
+
+
+def onehot_q(cand, V, dtype=torch.float32):
+    return torch.zeros(*cand.shape, V, device=cand.device, dtype=dtype).scatter_(-1, cand[..., None], 1.0)
+
+
+def onehot_logits(cand, V, dtype=torch.bfloat16):
+    return torch.full((*cand.shape, V), ONEHOT_LOGIT, device=cand.device, dtype=dtype).scatter_(
+        -1, cand[..., None], 0.0)
+
+
+def _fi_onehot(cand, p, seed=0):
+    import flashinfer
+    c32 = cand.int()
+    V = p.shape[-1]
+    return lambda: flashinfer.sampling.chain_speculative_sampling(onehot_q(cand, V, p.dtype), c32, p,
+                                                                  seed=seed, offset=0)[0]
+
+
+def _vllm_onehot(cand, p, seed=0):
+    x = VllmInputs.from_chain_onehot(cand, p)
+    return lambda: vllm_rejection_sample(x, generator=None)
+
+
+def _dense_onehot(fn):
+    return lambda cand, p, seed=0: (lambda: fn(cand, onehot_q(cand, p.shape[-1], p.dtype), p, seed=seed, offset=0)[0])
+
+
+def _fi_onehot_logits(cand, t, seed=0):
+    import flashinfer
+    c32 = cand.int()
+    V = t.shape[-1]
+    return lambda: flashinfer.sampling.chain_speculative_sampling(onehot_q(cand, V), c32, torch.softmax(t.float(), -1),
+                                                                  seed=seed, offset=0)[0]
+
+
+def _vllm_onehot_logits(cand, t, seed=0):
+    B, K1, V = t.shape
+    K = K1 - 1
+    ids = cand.reshape(-1).int()
+    cu = torch.arange(1, B + 1, device=cand.device, dtype=torch.int32) * K
+
+    def call():
+        p = torch.softmax(t.float(), -1)
+        return vllm_rejection_sample(VllmInputs(ids, cu, None, p[:, :K].reshape(B * K, V), p[:, K], K))
+    return call
+
+
+FIXED_ONEHOT = {
+    "A": {"flashinfer": _fi_onehot, "vllm": _vllm_onehot,
+          "s1": _dense_onehot(kernels.s1_eager), "s2": _dense_onehot(kernels.s2_lazy),
+          "s3": _dense_onehot(kernels.s3_multiblock),
+          "s1_onehot": lambda c, p, seed=0: lambda: kernels.s1_eager_onehot(c, p, seed=seed, offset=0)[0],
+          "s2_onehot": lambda c, p, seed=0: lambda: kernels.s2_lazy_onehot(c, p, seed=seed, offset=0)[0],
+          "s3_onehot": lambda c, p, seed=0: lambda: kernels.s3_multiblock_onehot(c, p, seed=seed, offset=0)[0]},
+    "B": {"softmax+flashinfer": _fi_onehot_logits, "softmax+vllm": _vllm_onehot_logits,
+          "s4": lambda c, t, seed=0: lambda: kernels.s4_logits(c, onehot_logits(c, t.shape[-1], t.dtype), t,
+                                                               seed=seed, offset=0)[0],
+          "s4_onehot": lambda c, t, seed=0: lambda: kernels.s4_logits_onehot(c, t, seed=seed, offset=0)[0]},
+}
+
+# ------------------------------------------------------------ greedy 검증 (temperature 0)
+# 입력: (cand [B,K], t logits [B,K+1,V]). 결정적이므로 seed는 쓰지 않는다.
+FIXED_GREEDY = {
+    "B": {"vllm_greedy": lambda c, t, seed=0: lambda: vllm_greedy_verify(c, t),
+          "greedy": lambda c, t, seed=0: lambda: kernels.greedy_verify(c, t)[0]},
 }
 
 

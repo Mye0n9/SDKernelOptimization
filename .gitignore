@@ -27,3 +27,6 @@ results/traces/*
 # Slurm logs
 slurm-*.out
 logs/
+
+# Generated verification inputs (model dumps, hundreds of MB each)
+data/

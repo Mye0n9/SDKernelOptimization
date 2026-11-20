@@ -1,4 +1,4 @@
-"""S1 fused eager / S2 lazy / S3 multi-block lazy / S4 logits-fused CUDA 커널의 Python 인터페이스 (proposal_final §2).
+"""Fused-Eager(s1) / Lazy(s2) / Split-Lazy(s3, multi-block lazy) / Logits-Fused(s4) CUDA 커널의 Python 인터페이스 (proposal_final §2).
 
 반환값은 (out_tokens [B,K+1] int64, accepted_len [B] int32). out_tokens 형식은 reference와 같다.
 
@@ -63,7 +63,7 @@ def s1_eager(cand_ids, q, p, u_accept=None, u_sample=None, *, seed: int = 0, off
              block: int = DEFAULT_BLOCK["s1"], vec: bool = True):
     ua, us = _uniforms(u_accept, u_sample)
     return tuple(ext().s1_eager(cand_ids, q, p, ua, us, seed, offset,
-                                _counter(q.device, cand_ids.shape[0]), block, vec))
+                                _counter(p.device, cand_ids.shape[0]), block, vec))
 
 
 def s2_lazy(cand_ids, q, p, u_accept=None, u_sample=None, *, seed: int = 0, offset: int = 0,
@@ -78,10 +78,13 @@ def _num_sms(index: int) -> int:
 
 
 def auto_lse_split(B: int, K: int, V: int, device, *, block: int = DEFAULT_BLOCK["s4"],
-                   waves: float = 2.0, min_chunk: int = 16384) -> int:
-    """S4의 G 기본값: 전체 block 수가 SM 수의 `waves`배가 되도록 하되 block당 원소가 min_chunk 이상."""
+                   waves: float = 2.0, min_chunk: int = 16384, rows: int | None = None) -> int:
+    """S4의 G 기본값: 전체 block 수가 SM 수의 `waves`배가 되도록 하되 block당 원소가 min_chunk 이상.
+
+    rows: 요청당 행 수 (기본 2K+1, one-hot draft는 K+1).
+    """
     sms = _num_sms(torch.device(device).index or 0)
-    rows = B * (2 * K + 1)
+    rows = B * (rows or (2 * K + 1))
     g = math.ceil(waves * sms / rows)
     return max(1, min(g, V // max(min_chunk, block)))
 
@@ -100,20 +103,62 @@ def auto_row_split(B: int, V: int, device, *, block: int = DEFAULT_BLOCK["s3"], 
 
 def s3_multiblock(cand_ids, q, p, u_accept=None, u_sample=None, *, seed: int = 0, offset: int = 0,
                   block: int = DEFAULT_BLOCK["s3"], vec: bool = True, row_split: int | None = None):
-    B, K, V = q.shape
-    G = row_split or auto_row_split(B, V, q.device, block=block)
+    B, V = p.shape[0], p.shape[2]
+    G = row_split or auto_row_split(B, V, p.device, block=block)
     ua, us = _uniforms(u_accept, u_sample)
-    return tuple(ext().s3_multiblock(cand_ids, q, p, ua, us, seed, offset, _counter(q.device, B), block, vec, G))
+    return tuple(ext().s3_multiblock(cand_ids, q, p, ua, us, seed, offset, _counter(p.device, B), block, vec, G))
 
 
 def s4_logits(cand_ids, draft_logits, target_logits, u_accept=None, u_sample=None, *, seed: int = 0,
               offset: int = 0, block: int = DEFAULT_BLOCK["s4"], vec: bool = True,
               lse_split: int | None = None, return_lse: bool = False):
-    B, K, V = draft_logits.shape
-    G = lse_split or auto_lse_split(B, K, V, draft_logits.device, block=block)
+    B, K = cand_ids.shape
+    V = target_logits.shape[2]
+    rows = K + 1 if draft_logits is None else 2 * K + 1
+    G = lse_split or auto_lse_split(B, K, V, target_logits.device, block=block, rows=rows)
     ua, us = _uniforms(u_accept, u_sample)
     return tuple(ext().s4_logits(cand_ids, draft_logits, target_logits, ua, us, seed, offset,
-                                 _counter(draft_logits.device, B), block, vec, G, return_lse))
+                                 _counter(target_logits.device, B), block, vec, G, return_lse))
+
+
+# ------------------------------------------------------------ one-hot draft (n-gram / prompt lookup / greedy draft)
+# draft가 결정적이면 q = e_{cand}. q / draft logits 텐서 없이 호출하고, 커널은 draft 행을 읽지 않는다.
+# 결과는 one-hot q를 dense로 만들어 넘긴 호출과 같다(tests/test_onehot.py).
+
+
+def s1_eager_onehot(cand_ids, p, u_accept=None, u_sample=None, **kw):
+    return s1_eager(cand_ids, None, p, u_accept, u_sample, **kw)
+
+
+def s2_lazy_onehot(cand_ids, p, u_accept=None, u_sample=None, **kw):
+    return s2_lazy(cand_ids, None, p, u_accept, u_sample, **kw)
+
+
+def s3_multiblock_onehot(cand_ids, p, u_accept=None, u_sample=None, **kw):
+    return s3_multiblock(cand_ids, None, p, u_accept, u_sample, **kw)
+
+
+def s4_logits_onehot(cand_ids, target_logits, u_accept=None, u_sample=None, **kw):
+    return s4_logits(cand_ids, None, target_logits, u_accept, u_sample, **kw)
+
+
+# ------------------------------------------------------------ greedy 검증 (temperature 0)
+
+
+def auto_greedy_split(B: int, K: int, V: int, device, *, block: int = 1024, waves: float = 2.0,
+                      min_chunk: int = 16384) -> int:
+    """greedy 검증의 G 기본값: Logits-Fused와 같은 규칙(행 K+1개)."""
+    return auto_lse_split(B, K, V, device, block=block, waves=waves, min_chunk=min_chunk, rows=K + 1)
+
+
+def greedy_verify(cand_ids, target, *, block: int = 1024, vec: bool = True, row_split: int | None = None):
+    """target [B,K+1,V] (logits 또는 확률)의 행별 argmax로 후보를 검증한다. (out [B,K+1], accepted_len [B]).
+
+    수락 = cand_i == argmax_i, 첫 불일치 j에서 argmax_j, 전부 일치하면 argmax_K(bonus). vLLM greedy 경로와 같다.
+    """
+    B, K = cand_ids.shape
+    G = row_split or auto_greedy_split(B, K, target.shape[2], target.device, block=block)
+    return tuple(ext().greedy_verify(cand_ids, target, _counter(target.device, B), block, vec, G))
 
 
 # ------------------------------------------------------------ baselines.SAMPLERS 형식
@@ -153,3 +198,13 @@ prepare_s1 = _prepare(s1_eager)
 prepare_s2 = _prepare(s2_lazy)
 prepare_s3 = _prepare(s3_multiblock)
 prepare_s4 = _prepare(s4_logits)  # (cand_ids, draft_logits, target_logits)
+
+# 키워드 이름(specsamp.names) 별칭. 기존 s1–s4 이름도 그대로 쓸 수 있다.
+fused_eager = s1_eager
+lazy = s2_lazy
+split_lazy = s3_multiblock
+logits_fused = s4_logits
+fused_eager_onehot = s1_eager_onehot
+lazy_onehot = s2_lazy_onehot
+split_lazy_onehot = s3_multiblock_onehot
+logits_fused_onehot = s4_logits_onehot
