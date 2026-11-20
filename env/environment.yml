@@ -25,3 +25,4 @@ dependencies:
       - accelerate
       - pyarrow  # bench.spec_workloads: HumanEval / GSM8K parquet
       - huggingface_hub
+      - flashinfer-python==0.7.2.post1  # 비교 대상 (JIT 빌드: env/activate.sh의 LIBRARY_PATH 필요)

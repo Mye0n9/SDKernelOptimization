@@ -3,6 +3,7 @@
 Exact chain speculative sampling 검증 단계(logits → tokens)의 CUDA 최적화.
 draft 후보 K개를 target 분포로 수락/거부하고 보정·bonus 토큰을 뽑는 sampler를, 기존 구현(FlashInfer, vLLM)보다
 빠르게 만드는 것이 목표다. 설계와 배경은 [design/proposal/proposal_final.md](design/proposal/proposal_final.md).
+진행 상황, 결과, 새 서버로 옮기는 방법은 [PROGRESS.md](PROGRESS.md)에 정리한다.
 
 ## 기법 (키워드 이름)
 
@@ -37,6 +38,7 @@ design/               제안서, 사전 분석, 환경 설정 문서
 ```bash
 conda env create -f env/environment.yml      # 환경 이름: specsamp (CUDA 12.8, PyTorch 2.8)
 source env/activate.sh                       # CUDA_HOME, TORCH_CUDA_ARCH_LIST(8.6;12.0), 노드별 빌드 캐시
+bash env/fetch_third_party.sh                # Wagner 비교 대상 소스 (tests/test_baselines.py에 필요)
 python -c "from specsamp import kernels; kernels.ext()"   # CUDA 확장 JIT 빌드 (처음 한 번 수 분)
 ```
 
