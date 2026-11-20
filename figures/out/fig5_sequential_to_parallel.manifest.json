@@ -1,0 +1,16 @@
+{
+  "pngDpi": 240,
+  "svgText": "paths",
+  "outputs": {
+    "png": {
+      "path": "fig5_sequential_to_parallel.png",
+      "byteSize": 682181,
+      "sha256": "53eb4be3ecaf27874eceb5d781d804878e88b010a600e6c47bda27a0bddafeb7"
+    },
+    "pdf": {
+      "path": "fig5_sequential_to_parallel.pdf",
+      "byteSize": 47487,
+      "sha256": "ad72c0e43230dfdafa6bf9808cd1149da8e7523c40dd848600a9e4097c7e09d4"
+    }
+  }
+}
