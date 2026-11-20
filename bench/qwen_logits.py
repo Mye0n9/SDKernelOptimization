@@ -40,8 +40,6 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data" / "qwen_logits"
 RES = ROOT / "results" / "qwen_logits"
-SHAREGPT = Path.home() / (".cache/huggingface/hub/datasets--Aeala--ShareGPT_Vicuna_unfiltered/snapshots/"
-                          "8b0048ad6ae8c22f46a78c15559dec98feef5539/ShareGPT_V4.3_unfiltered_cleaned_split.json")
 PAIRS = {"0.5b-1.5b": ("Qwen/Qwen2.5-0.5B", "Qwen/Qwen2.5-1.5B"),
          "0.5b-7b": ("Qwen/Qwen2.5-0.5B", "Qwen/Qwen2.5-7B")}
 N_REQ, KMAX, PREFIX, MAX_PROMPT = 64, 8, 32, 384
@@ -50,20 +48,9 @@ BS, KS = [1, 4, 16, 64], [4, 8]
 
 # ----------------------------------------------------------------------------- dump
 def prompts(n: int, seed: int = 0) -> list[str]:
-    convs = json.loads(SHAREGPT.read_text())
-    rng = random.Random(seed)
-    rng.shuffle(convs)
-    out = []
-    for c in convs:
-        turns = c.get("conversations") or []
-        if not turns or turns[0].get("from") != "human":
-            continue
-        text = turns[0]["value"].strip()
-        if 32 <= len(text) <= 4000:
-            out.append(f"User: {text}\n\nAssistant:")
-        if len(out) == n:
-            return out
-    raise RuntimeError("not enough prompts")
+    """ShareGPT 첫 사용자 발화 n개 (bench.spec_workloads.prompts와 같은 순서). HF 캐시에 없으면 내려받는다."""
+    from bench.spec_workloads import prompts as sw_prompts
+    return sw_prompts("sharegpt", n, seed)
 
 
 @torch.inference_mode()
