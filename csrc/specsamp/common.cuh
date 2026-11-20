@@ -187,6 +187,90 @@ struct LogitResidW {  // max(exp(t(v) - LSE_t) - exp(d(v) - LSE_d), 0)
   }
 };
 
+// one-hot draft (n-gram / prompt lookup / greedy draft): q = e_x 이므로 residual max(p - e_x, 0)은
+// x 자리만 0이고 나머지는 p 그대로다 (p(x) <= 1). q 행을 읽지 않는다.
+template <typename T, int VEC>
+struct ResidOneHotW {
+  const T* p;
+  int64_t x;
+  __device__ __forceinline__ void operator()(int64_t i, float (&w)[VEC]) const {
+    load_vec<T, VEC>(p + i, w);
+#pragma unroll
+    for (int k = 0; k < VEC; ++k)
+      if (i + k == x) w[k] = 0.f;
+  }
+};
+
+template <typename T, int VEC>
+struct LogitResidOneHotW {  // exp(t(v) - LSE_t), v != x
+  const T* t;
+  float lse_t;
+  int64_t x;
+  __device__ __forceinline__ void operator()(int64_t i, float (&w)[VEC]) const {
+    load_vec<T, VEC>(t + i, w);
+#pragma unroll
+    for (int k = 0; k < VEC; ++k) w[k] = (i + k == x) ? 0.f : __expf(w[k] - lse_t);
+  }
+};
+
+// ---------------------------------------------------------------- draft 표현 (확률 입력 커널의 policy)
+// DenseDraft: q [B,K,V]를 읽는다. OneHotDraft: q(x) = 1, residual은 p에서 x만 뺀다.
+template <typename T, int VEC>
+struct DenseDraft {
+  const T* q;
+  __device__ __forceinline__ float prob(int64_t b, int K, int i, int64_t V, int64_t x) const {
+    return to_f(q[(b * K + i) * V + x]);
+  }
+  __device__ __forceinline__ ResidW<T, VEC> resid(const T* prow, int64_t b, int K, int j, int64_t V,
+                                                  int64_t /*x*/) const {
+    return {prow, q + (b * K + j) * V};
+  }
+};
+
+template <typename T, int VEC>
+struct OneHotDraft {
+  __device__ __forceinline__ float prob(int64_t, int, int, int64_t, int64_t) const { return 1.f; }
+  __device__ __forceinline__ ResidOneHotW<T, VEC> resid(const T* prow, int64_t, int, int, int64_t,
+                                                        int64_t x) const {
+    return {prow, x};
+  }
+};
+
+// ---------------------------------------------------------------- argmax (greedy 검증)
+// (값, index) 쌍의 비교: 큰 값, 같으면 작은 index (torch.argmax와 같은 첫 최댓값 규칙). NaN은 무시.
+__device__ __forceinline__ void argmax_combine(float& v, long long& i, float v2, long long i2) {
+  if (i2 < 0) return;
+  if (i < 0 || v2 > v || (v2 == v && i2 < i)) v = v2, i = i2;
+}
+
+template <int BLOCK>
+__device__ __forceinline__ void block_argmax(float& v, long long& i, float* sv, long long* si) {
+  constexpr int NW = BLOCK / kWarp;
+  const int lane = threadIdx.x % kWarp, wid = threadIdx.x / kWarp;
+#pragma unroll
+  for (int o = kWarp / 2; o > 0; o >>= 1) {
+    const float v2 = __shfl_xor_sync(kFull, v, o);
+    const long long i2 = __shfl_xor_sync(kFull, i, o);
+    argmax_combine(v, i, v2, i2);
+  }
+  __syncthreads();
+  if (lane == 0) sv[wid] = v, si[wid] = i;
+  __syncthreads();
+  if (wid == 0) {
+    v = lane < NW ? sv[lane] : -INFINITY;
+    i = lane < NW ? si[lane] : -1;
+#pragma unroll
+    for (int o = kWarp / 2; o > 0; o >>= 1) {
+      const float v2 = __shfl_xor_sync(kFull, v, o);
+      const long long i2 = __shfl_xor_sync(kFull, i, o);
+      argmax_combine(v, i, v2, i2);
+    }
+    if (lane == 0) sv[0] = v, si[0] = i;
+  }
+  __syncthreads();
+  v = sv[0], i = si[0];
+}
+
 // ---------------------------------------------------------------- row sampling
 
 struct SampleSmem {
