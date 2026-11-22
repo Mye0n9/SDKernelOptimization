@@ -1,25 +1,27 @@
 # 진행 기록 (PROGRESS)
 
 > 이 파일은 진행 상황, 결과, 결정 사항, 환경 이전 방법을 한곳에 모은다. 새 서버나 새 작업 세션에서 이어 갈 때 이 파일부터 읽는다.
-> **최종 갱신:** 2026-11-20 · 기준 commit `37025d7` 이후 · 저장소 https://github.com/Mye0n9/SDKernelOptimization (`master`)
+> **최종 갱신:** 2026-11-22 · 기준 commit `69e0d6d` 이후 · 저장소 https://github.com/Mye0n9/SDKernelOptimization (`master`)
 
 ## 0. 한눈에 보기
 
 | 항목 | 상태 |
 |---|---|
-| 커널 | Fused-Eager(S1), Lazy(S2), Split-Lazy(S3), Logits-Fused(S4) 완료 · one-hot draft 경로, Greedy-Verify **구현 완료, GPU 검증 전** |
-| 정확성 | S1–S4: tests 95개 통과 (A6000 n01, PRO 6000 n05, commit `aaa54c4`) · `tests/test_onehot.py` **미실행** |
-| 측정 (합성 입력) | 두 GPU에서 compare + sweep + 오버헤드 분해 완료 (`*_v2_*`) |
-| 측정 (실제 Qwen logits) | 0.5B→1.5B, 0.5B→7B · 두 GPU 완료 (`qwen_v1_`) |
-| 여러 SD 방식 (1단계) | `bench/spec_workloads.py` + `bench/spec_pipeline.sh` **구현만, 미실행** |
+| 커널 | Fused-Eager(S1), Lazy(S2), Split-Lazy(S3), Logits-Fused(S4), one-hot draft 경로, Greedy-Verify 완료 |
+| 정확성 | S1–S4: tests 95개 통과 (A6000 n01, PRO 6000 n05, commit `aaa54c4`) · RTX 3090(b01): `test_onehot.py` 포함 **155개 통과** (11/20) |
+| 측정 (합성 입력) | A6000·PRO 6000·**RTX 3090**에서 compare + sweep + 오버헤드 분해 완료 (`*_v2_*`) |
+| 측정 (실제 Qwen logits) | 0.5B→1.5B, 0.5B→7B · A6000·PRO 6000 (`qwen_v1_`), RTX 3090 (`qwen_v1_rtx_`) 완료 |
+| 여러 SD 방식 (1단계) | workload 12개 RTX 3090 완료 (`sw_v1_`, §5.7) |
+| decoding 전체 (e2e) | `bench/decode_e2e.py` 실제 SD loop, RTX 3090 · eager/sdpa · S3·S4 완료(`e2e_v1_`, §5.8), S1·S2 측정 중(`e2e_v1_s12_`, job 884218) · flash_attention_2는 flash-attn 미설치로 미측정 |
 | 그림 | Fig 1–6 (`figures/out/`) |
-| 남은 큰 일 | spec_workloads 실행 → ablation → Roofline → decoding step 측정 → 발표(12/07) · 보고서(12/13) |
+| 남은 큰 일 | ablation → Roofline → 발표(12/07) · 보고서(12/13) |
+| **새 클러스터 (11/20~)** | login2 · **RTX 3090(P2)만 사용**. RTX 4090(P3)은 측정하지 않기로 함(11/22, §7.4). 환경·스크립트 이전 완료 |
 
 **다음에 할 일 (순서대로)**
-1. 새 커널 정확성: `python -m pytest tests/test_onehot.py -q` (GPU 노드에서)
-2. SD workload 측정: `bash bench/spec_pipeline.sh sw_v1_ A6000 PRO6000` → `python -m bench.spec_workloads report ...`
-3. 실제 logits에서 불일치 1–2건(§5.5) 원인 확인
-4. ablation(`__expf`/`expf`, cache hint, RNG, last-block vs 별도 커널), Roofline, Qwen decoding loop step 시간
+1. e2e S1·S2 결과 정리: job 884218 끝나면 `python -m bench.decode_e2e report --tag e2e_v1_s12_` → §5.8
+2. (선택) flash-attn 설치 후 `ATTNS=flash_attention_2 bash bench/e2e_pipeline.sh e2e_v1_ RTX3090`, 7B sdpa wall 시간 재측정(§5.8 메모)
+3. 실제 logits에서 불일치 1–3건(§5.5) 원인 확인
+4. ablation(`__expf`/`expf`, cache hint, RNG, last-block vs 별도 커널), Roofline(ncu 사용 가능)
 
 ---
 
@@ -152,17 +154,55 @@
 | fig5_sequential_to_parallel | 순차 단계 → 병렬 연산 대응 (수락 루프 → ballot, 합 → 트리, 역CDF → 2단계 scan, softmax → online 병합) |
 | fig6_depth_model_vs_measured | 순차 단계 수 vs 병렬 깊이(work-depth 모델)와 실측 |
 
+### 5.7 RTX 3090: S1–S4 개선 폭 요약 (K=8, V=151936, cold, CUDA Graph 시간)
+기준선: 확률 입력 커널(S1–S3)은 FlashInfer, Logits-Fused(S4)는 Softmax + FlashInfer, Greedy-Verify는 vLLM greedy. 값 = 기준선 시간 / 전략 시간.
+dense 8개 = 실제 model draft workload(ShareGPT/HumanEval/GSM8K, T 1·0.6, 모델 쌍 4종), one-hot 3개 = n-gram(prompt lookup) draft. 범위(geomean).
+출처: `results/percall/rtx3090_v2_compare_summary.csv`, `results/qwen_logits/b07/qwen_v1_rtx_compare_summary.csv`, `results/spec_workloads/b{07,18}/sw_v1_*compare_summary.csv`
+
+| 전략 | 입력 | B=1 | B=4 | B=16 | B=64 |
+|---|---|---|---|---|---|
+| S1 Fused-Eager | 합성 | 1.42 | 1.05 | – | 0.15 |
+| | 실제 Qwen 2쌍 | 1.32–1.46 | 0.71–0.95 | 0.32–0.34 | 0.15–0.16 |
+| | dense workload 8개 | 1.24–1.82 (1.45) | 0.70–0.96 (0.81) | 0.31–0.42 (0.34) | 0.14–0.21 (0.16) |
+| | one-hot 3개 (one-hot 경로) | 2.46–2.76 | 1.66–1.83 | 1.22–1.27 | 1.05–1.08 |
+| S2 Lazy | 합성 | 1.50 | 1.64 | – | 1.06 |
+| | 실제 Qwen 2쌍 | 1.97–2.00 | 1.87–2.50 | 1.48–1.52 | 1.04–1.15 |
+| | dense workload 8개 | 1.86–2.61 (2.04) | 1.87–2.50 (2.07) | 1.44–1.54 (1.49) | 1.04–1.34 (1.16) |
+| | one-hot 3개 (one-hot 경로) | 3.22–3.28 | 4.16–4.50 | 3.93–5.14 | 6.16–6.60 |
+| S3 Split-Lazy | 합성 | 9.15 | 6.56 | – | 1.56 |
+| | 실제 Qwen 2쌍 | 5.40–5.70 | 3.75–4.38 | 2.06–2.14 | 1.23–1.31 |
+| | dense workload 8개 | 3.37–6.10 (5.13) | 2.95–4.67 (3.89) | 2.06–2.26 (2.16) | 1.24–1.64 (1.38) |
+| | one-hot 3개 (one-hot 경로) | 5.90–6.44 | 6.42–6.75 | 6.42–6.48 | 7.74–8.03 |
+| S4 Logits-Fused | 합성 | 3.46 | 4.88 | – | 9.10 |
+| | 실제 Qwen 2쌍 | 4.45–4.49 | 5.52–5.78 | 8.38–8.46 | 9.82–9.84 |
+| | dense workload 8개 | 3.52–4.96 (4.39) | 4.02–5.83 (5.41) | 6.78–8.45 (8.11) | 9.06–9.99 (9.71) |
+| | one-hot 3개 (one-hot 경로) | 4.03–4.07 | 5.00–5.10 | 7.82–8.40 | 10.49–10.82 |
+| Greedy-Verify | T=0 2개 | 2.27–2.43 | 1.70 | 1.58–1.61 | 1.24 |
+
+- S1은 B=1에서만 이득(1.2–1.8배), B≥4에서 기준선보다 느림(B=64: 0.15배). 위치마다 보정 토큰을 미리 뽑아 일이 K+1배.
+- S2는 실제 입력에서 B=1–4 약 2배, B=64 1.0–1.3배. S3는 B=1 5–6배, B가 커질수록 줄어 B=64 1.2–1.6배.
+- S4는 B가 클수록 커짐(B=1 약 4.5배 → B=64 약 10배): softmax 결과 FP32 텐서를 쓰고 다시 읽는 DRAM 왕복이 사라짐.
+- n-gram draft에서는 one-hot 경로가 필수: dense 경로 S2·S3는 B=64에서 1.0–1.1배뿐(수락이 거의 없어 lazy 조기 종료 이점 없음), one-hot 경로는 6–8배.
+- eager 호출(Python에서 바로, host 포함, `results/overhead/b01/breakdown.csv`): B=1에서 FlashInfer 126 µs → S1 50, S2 46, S3 28 µs(2.5·2.7·4.6배), Softmax+FlashInfer 199 → S4 46 µs(4.3배). B=64는 graph와 거의 같음.
+
+### 5.8 decoding 전체 (RTX 3090, `results/decode_e2e/e2e_v1_summary.csv`)
+HF Qwen2.5 실제 SD loop(draft K회 + target 1회 + 검증 + cache 갱신), bf16, eager·sdpa attention, 32 step × 세션 5회. loop 정확성은 fp32에서 cache 없는 전체 forward와 logits 차이 0으로 확인.
+- 검증 단계 시간 자체(같은 loop 안): S4가 Softmax + FlashInfer 대비 B=1 5.0–5.3배, B=64 9.8–9.9배 — 커널 단위 결과와 같음. Softmax + S3는 1.0–1.4배뿐(softmax가 검증 시간 대부분).
+- step 전체: 검증 단계 비중이 작아 개선 폭이 작다. S4로 줄어드는 시간 / 기준 step 시간 = GPU kernel 기준 B=1 0.3%, B=64 1.5–3.5% (1.5B > 7B), wall 기준 B=64 0.7–1.5%.
+- HF eager는 CPU launch에 묶임(B=1 wall 약 235–245 ms 중 GPU kernel 43–45 ms). wall step 시간이 세션마다 ±5% 흔들려 검증 단계 차이는 wall에서 보이지 않는다.
+- 메모: 7B sdpa wall 시간이 B=4에서 820–918 ms(eager 303 ms)로 비정상, kernel 시간은 정상(70 ms) → 측정 중 노드 CPU 경합 추정, 재측정 필요.
+
 ## 6. 남은 작업
 
 | 우선 | 작업 | 메모 |
 |---|---|---|
-| 1 | `tests/test_onehot.py` 실행 | one-hot·greedy 커널 첫 GPU 검증 |
-| 1 | `spec_pipeline.sh` 실행 → report | workload 12개: 모델 쌍 4종, T 1.0/0.6/0, prompt lookup(one-hot), ShareGPT/HumanEval/GSM8K |
+| ~~1~~ | ~~`tests/test_onehot.py` 실행~~ | 11/20 RTX 3090 통과 |
+| ~~1~~ | ~~`spec_pipeline.sh` 실행 → report~~ | 11/20 RTX 3090 완료 (§5.7) |
 | 2 | 불일치 1–2건 원인 확인 | §5.5 |
 | 2 | Logits-Fused 마지막 block 병목 | 행 j sampling을 Split-Lazy처럼 분할 (Fig 2c, Fig 6b) |
 | 2 | ablation | `__expf` vs `expf`, cache hint, 내부 Philox vs 외부 uniform, last-block vs 별도 커널 |
 | 2 | Roofline | 바이트·병렬도 모델 예측 vs 측정 |
-| 3 | Qwen decoding loop step 시간 | proposal 약속 항목. 검증 단계만 교체해 tokens/s 비교 |
+| 1 | decoding loop: S1·S2 결과, flash_attention_2 | S3·S4 완료(§5.8). S1·S2 job 884218. flash-attn은 env에 미설치(설치 권한 필요) |
 | 3 | DFlash / EAGLE | 전용 추론 코드 필요 → `--external name=path`로 입력 파일만 넣으면 측정 가능 |
 | 3 | 트리 검증 (SpecInfer/Medusa/EAGLE tree) | 형제 후보 순차 루프 병렬화. 비교 대상 sgl-kernel `tree_speculative_sampling_target_only` |
 | 3 | S3 Python wrapper 오버헤드 | eager host 약 14 µs vs GPU 6 µs (graph 사용 시 무관) |
@@ -192,11 +232,12 @@ python -m pytest tests/ -q                       # GPU 노드에서
 | Slurm partition / 제한 | `-p gpu`, `-c 2`, `-t 03:00:00`–`04:00:00` | `bench/*.sh` | 이 클러스터는 사용자당 CPU 8 → 동시 job 4개. 다른 서버는 정책에 맞게 |
 | conda 경로 | `/data3/myeongseopkim/miniconda3` | 로그인 셸 PATH, `figures/make_all.sh`의 `PY` | `PY=<python> bash figures/make_all.sh` |
 | 빌드 캐시 | `build/torch_extensions/<host>` | `env/activate.sh` | 노드별 자동. NFS 공유여도 충돌 없음 |
-| HF 캐시 | `~/.cache/huggingface` | 모델·데이터셋 | 없으면 자동 다운로드(Qwen2.5 0.5B/1.5B/7B, SmolLM2, ShareGPT 464 MB, HumanEval, GSM8K). `HF_HOME`으로 위치 변경 |
+| HF 캐시 | `HF_HOME=$SPECSAMP_STORE/huggingface` (hub, datasets, xet, modules 모두 그 아래) | `env/activate.sh` | 없으면 자동 다운로드(Qwen2.5 0.5B/1.5B/7B, SmolLM2, ShareGPT 464 MB, HumanEval, GSM8K). `~/.cache/huggingface`는 이 폴더로 가는 링크(`env/setup_cluster.sh`) |
 | 디스크 | dump 입력 workload당 약 0.15–0.33 GB, 12개 약 3 GB | `data/` | git 제외. 새 서버에서 dump job이 다시 만든다 |
 | GPU 의존 기본값 | auto G는 SM 수, flush 크기는 L2 크기에서 자동 | `specsamp/kernels.py`, `bench/percall.py` | 코드 수정 불필요. 새 GPU에서는 `bench/pipeline.sh`로 sweep을 다시 돌려 기본값 손해를 확인 |
 | 그림 스타일 helper | research-loop Claude Code 플러그인의 `research_plot` | `figures/make_all.sh`의 `PL` | 플러그인이 없으면 그림 스크립트의 `rp.style_context`/`save_figure`를 matplotlib 기본으로 대체해야 함 |
 | 프로파일러 | ncu 카운터 권한 없음(`RmProfilingAdminOnly=1`), nsys 2022.1은 너무 오래됨 | – | 새 서버에서 권한이 있으면 ncu로 DRAM bytes·stall 측정 가능 |
+| Slurm 설정 전체 | (이전) `-p gpu`, gres `A6000`/`PRO6000` | `env/cluster.sh` | 11/20부터 한곳에 모음: `sb_gpu <GPU 종류>`가 partition·gres·제외 노드·CPU를 준다. 새 클러스터는 이 파일만 고친다 |
 
 ### 7.3 새 GPU에서 처음 돌릴 순서
 1. `bash bench/pipeline.sh <GPU> <tag>`: 정확성 + 오버헤드 분해 + compare + sweep (job 4개)
@@ -204,6 +245,39 @@ python -m pytest tests/ -q                       # GPU 노드에서
 3. `python -m bench.cross_gpu A6000=a6000_v2_ PRO6000=pro6000_v2_ <NEW>=<tag>` 로 기존 GPU와 비교
 4. `bash bench/qwen_pipeline.sh <tag> <GPU>` (실제 logits), `bash bench/spec_pipeline.sh <tag> <GPU>` (SD workload)
 5. 결과를 이 파일 §5에 추가하고 commit
+
+### 7.4 현재 클러스터: login2 (RTX 3090, 2026-11-20부터)
+
+**RTX 4090(P3)은 측정하지 않는다 (11/22 결정).** 11/20에 제출한 4090 job 8개 중 smoke는 취소, 나머지 7개는 11/21 c00에서 시작 즉시 실패(§8). 다시 제출하지 않았다. `GPU_TYPES_DEFAULT=RTX3090`(env/cluster.sh)이라 `rerun_all.sh` 등은 기본으로 3090만 제출한다. 4090 결과 파일은 없다.
+
+| 항목 | 값 |
+|---|---|
+| 노드 | P2: RTX 3090 ×4, b00–b31 (sm_86, 82 SM, L2 6 MiB, 24 GB). (P3: RTX 4090 c00/c01/c03 — 사용 안 함) |
+| driver | 580.65.06 (CUDA 13.0) → cu128 환경 그대로 실행. 노드에 인터넷 있음 |
+| Slurm | gres `gpu:rtx_3090`, job 최대 12시간, 사용자 CPU 상한 없음(확인 시점), `DefMemPerNode=UNLIMITED` → 모든 job에 `--mem` 지정(측정 32G, dump 64G) |
+| 제외 노드 | b24: GPU 장치 파일 없음(`No devices were found`), b25: Slurm 밖 프로세스가 GPU 메모리 약 13 GB 점유 → `SB_EXCLUDE_P2=b24,b25` |
+| 저장 위치 | `/home` 할당량이 작아(11/20 HF 다운로드 중 초과) HF 파일 전체를 `HF_HOME=/shared/s3/lab07/myeongseopkim/huggingface`(hub·datasets·xet·modules)에 둔다. `~/.cache/huggingface` → 같은 폴더 링크라 환경변수 없이 실행한 코드도 같은 곳을 씀(11/21: 기존 ~/.cache의 Qwen3-8B·dflash·SDAR 24 GB를 합쳐 옮김). dump 입력은 `data/` → `/shared/s3/lab07/myeongseopkim/SDKernelOptimization/data` 링크. `SPECSAMP_STORE`로 변경 (env/activate.sh) |
+| conda | `~/anaconda3` (env/activate.sh가 PATH에 없으면 자동으로 찾음, `SPECSAMP_CONDA`로 지정 가능) |
+| arch / 빌드 캐시 | `TORCH_CUDA_ARCH_LIST=8.6;8.9`(8.9는 4090용으로 넣었던 것, 그대로 둬도 무방), 캐시 `build/torch_extensions/sm86_89`(노드 공유, login에서 미리 빌드) |
+| 프로파일러 | `RmProfilingAdminOnly=0` → **ncu 카운터 사용 가능** (Roofline·DRAM bytes 측정에 쓸 수 있음) |
+| 그림 | research-loop 플러그인이 이 서버에 없음 → `PL=<플러그인 경로>` 지정 전에는 `figures/make_all.sh` 실행 불가 |
+
+순서 (login 노드에서):
+```bash
+bash env/setup_cluster.sh --smoke      # env 생성, third_party, 커널 미리 빌드, ptxas(sm_86/89), HF 모델·데이터 받기, GPU별 테스트 job
+bash bench/rerun_all.sh submit         # RTX 3090: 정확성(test_onehot 포함)+오버헤드+compare+sweep, Qwen logits, SD workload
+bash bench/rerun_all.sh status         # job 상태, 실패 로그
+bash bench/rerun_all.sh report         # merge → cross_gpu(A6000·PRO 6000·RTX 3090) → Qwen report → SD workload report
+bash bench/e2e_pipeline.sh e2e_v1_ RTX3090   # decoding 전체 (ATTNS, STRATEGIES로 선택)
+FIG_GPUS=RTX3090 PL=<plugin> bash figures/make_all.sh
+```
+tag: 합성 `rtx3090_v2_`(이전 `*_v2_`와 같은 방법), 실제 logits `qwen_v1_rtx_`, SD workload `sw_v1_`, decoding 전체 `e2e_v1_`(S3·S4), `e2e_v1_s12_`(S1·S2).
+결과 폴더는 노드 이름(b??)으로 나뉘고, report는 jsonl의 GPU 이름으로 묶는다.
+
+11/20 코드 변경 (이전 결과와의 비교에 영향 없음):
+- `bench/spec_workloads.py`: shard별 결과 파일 이름에 `shard{i}of{n}_`를 붙임(이전에는 같은 노드에 shard 두 개가 오면 덮어씀), report가 GPU 이름만으로 host 폴더를 찾음
+- `scripts/ptxas_resources.py`: SM당 block 상한을 아키텍처별로(sm_86 16, sm_89 24, sm_120 32). 이전 표는 모두 32로 계산 → block ≤ 64 변형의 이론 occupancy만 달라짐
+- `bench/pipeline.sh` 정확성 job이 `tests/` 전체(= `test_onehot.py` 포함)를 돌림
 
 ## 8. 겪은 문제와 해결 (재발 방지)
 
@@ -218,6 +292,13 @@ python -m pytest tests/ -q                       # GPU 노드에서
 | afterok 의존 job이 영원히 대기 | 선행 job 실패 | `scancel` 후 재제출 |
 | HumanEval/GSM8K 로드 실패 | pyarrow 없음 | `environment.yml`에 추가 (이 서버 env에는 11/20 설치) |
 | CUPTI kernel 기록 누락(n03) | 드라이버/권한 | GPU 시간은 graph replay로 대체 |
+| (login2) b24에서 `No devices were found` | 노드에 `/dev/nvidia[0-3]` 없음 | `env/cluster.sh`의 `SB_EXCLUDE_P2` |
+| (login2) HF 다운로드 중 `Disk quota exceeded` | /home 할당량. 이 HF 캐시는 실제 파일을 `hub/blobs/`에 모아 두고 모델 폴더는 링크라 `models--*`만 지우면 공간이 안 생김 | 큰 파일은 `SPECSAMP_STORE`(/shared) 아래 |
+| (login2) dump job CUDA OOM → measure job `DependencyNeverSatisfied` | b25 GPU마다 Slurm 밖 죽은 프로세스가 약 13 GB 점유(GPU 격리는 정상: job마다 다른 UUID) | b25 제외, 모든 job 시작 시 GPU 사용량 기록·경고, dump job은 2 GiB 넘게 쓰여 있으면 바로 중단(`GPU_GUARD`). 실패한 dump이 남긴 일부 쌍 파일은 건너뛰고 없는 쌍만 다시 dump |
+| (login2) qwen_logits·spec_workloads measure가 B=64에서 CUDA OOM (자기 프로세스가 23 GB) | 전략마다 입력 묶음 8개를 따로 복사(B=64·V=151936에서 묶음 하나 약 0.7 GB × 전략 5–8개). A6000 48 GB에서는 들어갔으나 24 GB GPU에서 넘침 | `subset_args()`로 묶음을 한 번만 만들고 전략들이 공유(커널·vLLM 이식본 모두 입력을 읽기만 함, seed·묶음 동일). 실패 job의 부분 jsonl은 `results/_failed_oom_20261120/`로 옮김 |
+| (login2) RTX 4090 job 7개가 c00에서 시작 즉시 FAILED (ExitCode 0:53, 0초, 로그 파일 없음, 11/21 19:36) | job step이 로그 파일을 만들기 전에 실패 → c00의 노드 문제로 추정(c03에서는 같은 job이 정상 시작). c00이 다른 사용자에게 할당돼 있어 확인 못 함 | 4090은 측정하지 않기로 해 재제출 안 함. 쓸 경우 `SB_EXCLUDE_P3=c00` |
+| (login2) 256토큰 이상 ShareGPT 프롬프트 부족으로 e2e 실패 | 2000개 중 293개만 조건 만족(320개 필요) | `decode_e2e.load_prompts`가 20000개까지 살펴봄 |
+| (login2) `--mem` 없는 job이 오래 대기할 수 있음 | `DefMemPerNode=UNLIMITED` + `CR_CORE_MEMORY` | 모든 sbatch에 `--mem` |
 
 ## 9. 이 파일 갱신 규칙
 - 측정을 돌리면 §0 상태표, §5 결과(파일 경로와 tag 포함), §6 남은 작업을 고친다.
