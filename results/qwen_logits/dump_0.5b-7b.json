@@ -82,6 +82,6 @@
   "format": "User: ...\\n\\nAssistant:",
   "temperature": 1.0,
   "logits_dtype": "bfloat16",
-  "host": "n02",
-  "gpu": "NVIDIA RTX A6000"
+  "host": "b01",
+  "gpu": "NVIDIA GeForce RTX 3090"
 }

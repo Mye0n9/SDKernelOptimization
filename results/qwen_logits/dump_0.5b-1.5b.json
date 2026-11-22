@@ -73,10 +73,15 @@
     46,
     96
   ],
+  "lm_head_rows": {
+    "draft": 151936,
+    "target": 151936
+  },
+  "target_mass_dropped_max": 2.980232238769531e-07,
   "source": "ShareGPT_V4.3 first human turn",
   "format": "User: ...\\n\\nAssistant:",
   "temperature": 1.0,
   "logits_dtype": "bfloat16",
-  "host": "n01",
-  "gpu": "NVIDIA RTX A6000"
+  "host": "b25",
+  "gpu": "NVIDIA GeForce RTX 3090"
 }
