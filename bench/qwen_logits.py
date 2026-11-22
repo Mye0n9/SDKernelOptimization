@@ -24,6 +24,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import csv
 import itertools
 import json
@@ -195,13 +196,21 @@ class WarmTimer:
         return float(np.median([s.elapsed_time(e) for s, e in self.ev]))
 
 
-def graphs_over_subsets(prep, args, B: int):
-    from bench.graphable import capture
+def subset_args(args, B: int) -> list[tuple]:
+    """N_SEEDS개 입력 묶음(요청 B개씩). 전략들이 같은 묶음을 공유한다(호출은 입력을 읽기만 한다).
+    전략마다 따로 복사하면 B=64, V=151936에서 묶음 하나가 약 0.7 GB라 24 GB GPU(RTX 3090/4090)를 넘는다."""
     from bench.percall import N_SEEDS
-    calls = []
-    for k, idx in enumerate(subsets(args[0].shape[0], B, N_SEEDS)):
+    out = []
+    for idx in subsets(args[0].shape[0], B, N_SEEDS):
         idx = idx.to(args[0].device)
-        calls.append(prep(*(a.index_select(0, idx).contiguous() for a in args), seed=1000 + k))
+        out.append(tuple(a.index_select(0, idx).contiguous() for a in args))
+    return out
+
+
+def graphs_over_subsets(prep, subs: list[tuple]):
+    """subs: subset_args()의 결과. 묶음 k는 seed 1000+k (공유 전과 같다)."""
+    from bench.graphable import capture
+    calls = [prep(*a, seed=1000 + k) for k, a in enumerate(subs)]
     replays, err = capture(calls)
     if replays is None:
         raise RuntimeError(err)
@@ -244,16 +253,18 @@ def measure_all(tag: str, pairs: list[str]):
             for B in BS:
                 cond = {"input": pair, "B": B, "K": K, "V": V}
                 args = (cand, q, p)
-                strat = {n: graphs_over_subsets(FIXED["A"][n], args, B) for n in FIXED["A"]}
+                subs = subset_args(args, B)
+                strat = {n: graphs_over_subsets(FIXED["A"][n], subs) for n in FIXED["A"]}
                 lines += measure(timer, cond, strat, "flashinfer", out_dir, tag + "compare", "A",
                                  subset_accept("A", args, B))
-                del strat
+                del strat, subs
                 torch.cuda.empty_cache()
                 args = (cand, d, t)
-                strat = {n: graphs_over_subsets(FIXED["B"][n], args, B) for n in FIXED["B"]}
+                subs = subset_args(args, B)
+                strat = {n: graphs_over_subsets(FIXED["B"][n], subs) for n in FIXED["B"]}
                 lines += measure(timer, cond, strat, "softmax+flashinfer", out_dir, tag + "compare", "B",
                                  subset_accept("B", args, B))
-                del strat
+                del strat, subs
                 torch.cuda.empty_cache()
             del cand, d, t, q, p
             torch.cuda.empty_cache()
@@ -330,6 +341,9 @@ def main():
     pairs = a.pairs.split(",")
     if a.mode == "dump":
         for pr in pairs:
+            if (DATA / f"{pr}.pt").exists() and not os.environ.get("FORCE_DUMP"):
+                print(f"skip {pr} (이미 있음, 다시 만들려면 FORCE_DUMP=1)")
+                continue
             dump(pr)
     elif a.mode == "measure":
         measure_all(a.tag, pairs)

@@ -18,12 +18,12 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import BS, GPU_LABEL, LOGIT, PROB, STYLE, helper, label, real, synthetic  # noqa: E402
+from common import BS, FIG_GPUS, GPU_LABEL, LOGIT, PROB, STYLE, helper, label, real, synthetic  # noqa: E402
 
 rp = helper(sys.argv[1])
 OUT = Path(sys.argv[2])
 K, L2 = 8, "cold"
-GPUS = ["A6000", "PRO6000"]
+GPUS = FIG_GPUS
 UNITS = [("A", PROB, "flashinfer", "probability input"), ("B", LOGIT, "softmax+flashinfer", "logits input")]
 
 

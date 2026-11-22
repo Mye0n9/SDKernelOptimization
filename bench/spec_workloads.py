@@ -27,7 +27,8 @@ Usage:
   python -m bench.spec_workloads list
   python -m bench.spec_workloads dump    [--workloads a,b] [--shard i/n]
   python -m bench.spec_workloads measure --tag sw_v1_ [--workloads a,b] [--shard i/n]
-  python -m bench.spec_workloads report  A6000=<host> PRO6000=<host> --tag sw_v1_
+  python -m bench.spec_workloads report  RTX3090 RTX4090 --tag sw_v1_     (GPU 이름으로 host 폴더를 자동으로 찾음)
+  python -m bench.spec_workloads report  A6000=<host> PRO6000=<host> --tag sw_v1_   (host 직접 지정)
 """
 from __future__ import annotations
 
@@ -313,17 +314,20 @@ def stats(kind: str, cand, d, t) -> dict:
     return input_stats(cand, q, p)
 
 
-def measure_all(tag: str, workloads: list[Workload], external: dict[str, str]):
+def measure_all(tag: str, workloads: list[Workload], external: dict[str, str], shard: str | None = None):
     import bench.stages as st
     from bench.graphable import FIXED, FIXED_GREEDY, FIXED_ONEHOT
     from bench.percall import N_SEEDS, measure
-    from bench.qwen_logits import WarmTimer, graphs_over_subsets, subsets
+    from bench.qwen_logits import WarmTimer, graphs_over_subsets, subset_args, subsets
     from specsamp import kernels
 
     kernels.ext()
     host = socket.gethostname().split(".")[0]
     out_dir = RES / host
     out_dir.mkdir(parents=True, exist_ok=True)
+    if shard:  # 같은 host에 shard 두 개가 와도 결과 파일이 겹치지 않게 한다
+        i, n = map(int, shard.split("/"))
+        tag = f"{tag}shard{i}of{n}_"
     timer = WarmTimer()
     lines, rows = [], []
 
@@ -359,9 +363,10 @@ def measure_all(tag: str, workloads: list[Workload], external: dict[str, str]):
             for B in BS:
                 cond = {"workload": w.name, "kind": w.kind, "B": B, "K": K, "V": V}
                 for unit, strats, args, base, acc_fn in units:
-                    strat = {n: graphs_over_subsets(prep, args, B) for n, prep in strats.items()}
+                    subs = subset_args(args, B)
+                    strat = {n: graphs_over_subsets(prep, subs) for n, prep in strats.items()}
                     lines += measure(timer, cond, strat, base, out_dir, tag + "compare", unit, accept(acc_fn, args, B))
-                    del strat
+                    del strat, subs
                     torch.cuda.empty_cache()
             del cand, d, t
             torch.cuda.empty_cache()
@@ -376,17 +381,37 @@ OURS = {"dense": [("A", "s2"), ("A", "s3"), ("B", "s4")],
         "greedy": [("B", "greedy")]}
 
 
-def report(hosts: dict[str, str], tag: str):
-    """hosts: {GPU 이름: host}. 워크로드별 기준 대비 배율(K=8) 표를 출력하고 CSV로 쓴다."""
+def _summaries(gpu: str, host: str | None, tag: str) -> list[Path]:
+    """GPU 하나의 compare_summary 파일들. host를 주면 그 폴더만, 아니면 모든 host 폴더에서
+    {tag}compare.jsonl의 gpu 이름이 GPU 이름(공백·대소문자 무시)을 포함하는 것을 고른다(shard 포함)."""
+    pattern = f"{tag}compare_summary.csv", f"{tag}shard*_compare_summary.csv"
+    dirs = [RES / host] if host else sorted(d for d in RES.iterdir() if d.is_dir())
+    key = gpu.replace(" ", "").lower()
+    found = []
+    for d in dirs:
+        for pat in pattern:
+            for path in sorted(d.glob(pat)):
+                if not host:
+                    meta = path.with_name(path.name.replace("compare_summary.csv", "compare.jsonl"))
+                    name = json.loads(meta.open().readline())["gpu"] if meta.exists() else ""
+                    if key not in name.replace(" ", "").lower():
+                        continue
+                found.append(path)
+    return found
+
+
+def report(hosts: dict[str, str | None], tag: str):
+    """hosts: {GPU 이름: host 또는 None(자동)}. 워크로드별 기준 대비 배율(K=8) 표를 출력하고 CSV로 쓴다."""
     import bench.stages as st
     from specsamp.names import label
     out = []
     for gpu, host in hosts.items():
-        path = RES / host / f"{tag}compare_summary.csv"
-        if not path.exists():
-            print(f"{gpu}: {path} 없음")
+        paths = _summaries(gpu, host, tag)
+        if not paths:
+            print(f"{gpu}: {tag}*compare_summary.csv 없음 (host={host or '자동'})")
             continue
-        data = list(csv.DictReader(path.open()))
+        print(f"{gpu}: " + ", ".join(str(p.relative_to(RES)) for p in paths))
+        data = [r for path in paths for r in csv.DictReader(path.open())]
         for r in data:
             if int(r["K"]) != 8:
                 continue
@@ -417,7 +442,7 @@ def select(names: str | None, shard: str | None) -> list[Workload]:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["list", "dump", "measure", "report"])
-    ap.add_argument("hosts", nargs="*", help="report: GPU=host")
+    ap.add_argument("hosts", nargs="*", help="report: GPU 이름(host 자동) 또는 GPU=host")
     ap.add_argument("--workloads", default=None, help="쉼표로 구분한 workload 이름 (기본: DEFAULT 전체)")
     ap.add_argument("--shard", default=None, help="'i/n': workload 목록을 n개로 나눈 i번째")
     ap.add_argument("--external", action="append", default=[], help="name=path (external workload 입력 파일)")
@@ -435,9 +460,10 @@ def main():
                 continue
             dump(w)
     elif a.mode == "measure":
-        measure_all(a.tag, ws + [Workload.parse(n) for n in external if Workload.parse(n) not in ws], external)
+        measure_all(a.tag, ws + [Workload.parse(n) for n in external if Workload.parse(n) not in ws], external,
+                    a.shard)
     else:
-        report(dict(x.split("=", 1) for x in a.hosts), a.tag)
+        report({x.split("=", 1)[0]: (x.split("=", 1)[1] if "=" in x else None) for x in a.hosts}, a.tag)
 
 
 if __name__ == "__main__":
