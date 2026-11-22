@@ -53,12 +53,13 @@ FlashInfer는 [results/baseline_manifest.csv](results/baseline_manifest.csv)의 
 python -m pytest tests/ -q
 ```
 
-측정 (Slurm, GPU 종류는 gres 이름 `A6000` / `PRO6000`). job당 CPU 2개:
+측정 (Slurm). GPU 종류 이름 `RTX3090` / `RTX4090`(현재 클러스터), `A6000` / `PRO6000`(이전).
+partition·gres·제외 노드·CPU·메모리는 [env/cluster.sh](env/cluster.sh) 한곳에서 정한다. 현재 클러스터 전체 재측정은 `bash bench/rerun_all.sh submit`:
 
 ```bash
-bash bench/pipeline.sh <A6000|PRO6000> <tag>          # 합성 입력: 정확성 + 오버헤드 분해 + compare + sweep
-bash bench/qwen_pipeline.sh <tag> A6000 PRO6000       # 실제 Qwen2.5 logits (0.5B→1.5B, 0.5B→7B)
-bash bench/spec_pipeline.sh <tag> A6000 PRO6000       # 여러 speculative decoding workload (아래)
+bash bench/pipeline.sh <RTX3090|RTX4090|A6000|PRO6000> <tag>          # 합성 입력: 정확성 + 오버헤드 분해 + compare + sweep
+bash bench/qwen_pipeline.sh <tag> RTX3090 RTX4090       # 실제 Qwen2.5 logits (0.5B→1.5B, 0.5B→7B)
+bash bench/spec_pipeline.sh <tag> RTX3090 RTX4090       # 여러 speculative decoding workload (아래)
 ```
 
 결과 정리:
@@ -67,7 +68,7 @@ bash bench/spec_pipeline.sh <tag> A6000 PRO6000       # 여러 speculative decod
 python -m bench.percall merge --tag <tag> --kind {compare,sweep}
 python -m bench.cross_gpu A6000=<tag> PRO6000=<tag>
 python -m bench.qwen_logits report A6000=a6000_v2_ PRO6000=pro6000_v2_ --tag qwen_v1_
-python -m bench.spec_workloads report A6000=<host> PRO6000=<host> --tag <tag>
+python -m bench.spec_workloads report RTX3090 RTX4090 --tag <tag>   # host 폴더는 GPU 이름으로 자동
 bash figures/make_all.sh
 ```
 

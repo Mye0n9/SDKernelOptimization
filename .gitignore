@@ -30,3 +30,6 @@ logs/
 
 # Generated verification inputs (model dumps, hundreds of MB each)
 data/
+
+# server-specific symlink to $SPECSAMP_STORE (env/setup_cluster.sh)
+/data
