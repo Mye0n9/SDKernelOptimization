@@ -1,7 +1,7 @@
 # 진행 기록 (PROGRESS)
 
 > 이 파일은 진행 상황, 결과, 결정 사항, 환경 이전 방법을 한곳에 모은다. 새 서버나 새 작업 세션에서 이어 갈 때 이 파일부터 읽는다.
-> **최종 갱신:** 2026-11-22 · 기준 commit `69e0d6d` 이후 · 저장소 https://github.com/Mye0n9/SDKernelOptimization (`master`)
+> **최종 갱신:** 2026-11-27 · 기준 commit `69e0d6d` 이후 · 저장소 https://github.com/Mye0n9/SDKernelOptimization (`master`)
 
 ## 0. 한눈에 보기
 
@@ -12,16 +12,20 @@
 | 측정 (합성 입력) | A6000·PRO 6000·**RTX 3090**에서 compare + sweep + 오버헤드 분해 완료 (`*_v2_*`) |
 | 측정 (실제 Qwen logits) | 0.5B→1.5B, 0.5B→7B · A6000·PRO 6000 (`qwen_v1_`), RTX 3090 (`qwen_v1_rtx_`) 완료 |
 | 여러 SD 방식 (1단계) | workload 12개 RTX 3090 완료 (`sw_v1_`, §5.7) |
-| decoding 전체 (e2e) | `bench/decode_e2e.py` 실제 SD loop, RTX 3090 · eager/sdpa · S3·S4 완료(`e2e_v1_`, §5.8), S1·S2 측정 중(`e2e_v1_s12_`, job 884218) · flash_attention_2는 flash-attn 미설치로 미측정 |
+| decoding 전체 (e2e) | `bench/decode_e2e.py` 실제 SD loop, RTX 3090 · eager/sdpa · S1–S4 모두 완료(`e2e_v1_` S3·S4, `e2e_v1_s12_` S1·S2, §5.8) · flash_attention_2는 flash-attn 미설치로 미측정 |
 | 그림 | Fig 1–6 (`figures/out/`) |
-| 남은 큰 일 | ablation → Roofline → 발표(12/07) · 보고서(12/13) |
+| **방향 수정 (11/27)** | 검증 커널은 최대 약 10배인데 step 전체는 B=64에서도 수 % → 범위를 **speculative decoding loop 전체(검증 커널 + forward·loop 엔지니어링)**로 확대. 근거·변경 항목·테스트 계획: **`design/plan/direction_20261127.md`** |
+| loop 최적화 | ③ step 전체 CUDA Graph 구현·fp32 정확성 확인(`bench/decode_graph.py`), smoke에서 B=1 4.8배·B=64 1.9배. 전체 측정 `graph_v1_` job 919131 대기 · ① K 조정, ②④ cache rollback, ⑤ fused draft 샘플링 예정 |
+| 남은 큰 일 | ③ 결과 → ① → ②④ → 발표(12/07) · 보고서(12/13). Roofline·ablation은 ② 이후 |
 | **새 클러스터 (11/20~)** | login2 · **RTX 3090(P2)만 사용**. RTX 4090(P3)은 측정하지 않기로 함(11/22, §7.4). 환경·스크립트 이전 완료 |
 
 **다음에 할 일 (순서대로)**
-1. e2e S1·S2 결과 정리: job 884218 끝나면 `python -m bench.decode_e2e report --tag e2e_v1_s12_` → §5.8
-2. (선택) flash-attn 설치 후 `ATTNS=flash_attention_2 bash bench/e2e_pipeline.sh e2e_v1_ RTX3090`, 7B sdpa wall 시간 재측정(§5.8 메모)
-3. 실제 logits에서 불일치 1–3건(§5.5) 원인 확인
-4. ablation(`__expf`/`expf`, cache hint, RNG, last-block vs 별도 커널), Roofline(ncu 사용 가능)
+순서와 테스트 기준은 `design/plan/direction_20261127.md` §3–4가 기준이다.
+1. ③ step CUDA Graph 결과 정리: job 919131 끝나면 `python -m bench.decode_graph report --tag graph_v1_` → §5.9
+2. ① 고정 K 비교(graph 모드, K 2/3/4/6/8) → 조기 종료
+3. ②④ cache rollback + 요청별 길이 attention(FlashInfer). 착수 전 `repeat_kv` 추정을 profile로 확인
+4. 발표 구성안에 loop 최적화 절 추가, 그림 F1·F2
+5. (시간이 되면) ⑤ fused draft 샘플링 커널, Roofline, ablation, 불일치 1–3건(§5.5) 원인
 
 ---
 
@@ -42,6 +46,8 @@
 | 11/09–11/10 | 실제 Qwen2.5 logits dump·측정 (A6000 n02, PRO 6000 n05) | `0e06a08` |
 | 11/12 | 키워드 이름, 설명 그림 Fig 1–6 | `3a04b44` |
 | 11/20 | one-hot draft 경로, Greedy-Verify, vLLM no-draft/greedy 경로, SD workload 모듈, README, GitHub 연동 | `37025d7` |
+| 11/20–11/23 | RTX 3090 클러스터 이전, 전체 재측정, 실제 SD loop(`decode_e2e.py`)로 step 단위 측정(S1–S4) | `b443c43`, `60e5a8b` |
+| 11/27 | e2e 결과 분석(왜 step 개선이 작은가) → forward profile → **방향 수정**(`design/plan/direction_20261127.md`), step 전체 CUDA Graph 구현 | 이 commit |
 
 ## 3. 구현 현황
 
@@ -190,19 +196,25 @@ HF Qwen2.5 실제 SD loop(draft K회 + target 1회 + 검증 + cache 갱신), bf1
 - 검증 단계 시간 자체(같은 loop 안): S4가 Softmax + FlashInfer 대비 B=1 5.0–5.3배, B=64 9.8–9.9배 — 커널 단위 결과와 같음. Softmax + S3는 1.0–1.4배뿐(softmax가 검증 시간 대부분).
 - step 전체: 검증 단계 비중이 작아 개선 폭이 작다. S4로 줄어드는 시간 / 기준 step 시간 = GPU kernel 기준 B=1 0.3%, B=64 1.5–3.5% (1.5B > 7B), wall 기준 B=64 0.7–1.5%.
 - HF eager는 CPU launch에 묶임(B=1 wall 약 235–245 ms 중 GPU kernel 43–45 ms). wall step 시간이 세션마다 ±5% 흔들려 검증 단계 차이는 wall에서 보이지 않는다.
-- 메모: 7B sdpa wall 시간이 B=4에서 820–918 ms(eager 303 ms)로 비정상, kernel 시간은 정상(70 ms) → 측정 중 노드 CPU 경합 추정, 재측정 필요.
+- S1·S2(`results/decode_e2e/e2e_v1_s12_summary.csv`, b30·b20·b23, 기준선 포함 별도 job): 검증 단계 배율 S1 1.10–1.14(B=1) → 0.86–0.87(B=64), S2 1.18–1.19(B=1) → 1.00(B=64). 검증 시간 대부분이 softmax라 커널 배율이 희석됨. step 기준 S1 −0.3~−0.6%(B=64, 느려짐), S2 0.0–0.1%.
+- 정리(K=8, kernel 기준 step 단축, B=1 / B=64): S1 0.05% / −0.3~−0.6%, S2 0.06% / 0.01–0.02%, Softmax+S3 0.1% / 0.02–0.05%, **S4 0.3% / 1.5–3.5%**. 기준선 검증 비중 0.3–0.4% / 1.6–3.9%.
+- 메모: `e2e_v1_`의 7B sdpa wall 시간(B=4 820–918 ms)은 b01 노드 문제였다. `e2e_v1_s12_`(b23)에서는 232–402 ms로 eager와 비슷. kernel 기준 수치는 두 측정 모두 정상.
 
 ## 6. 남은 작업
 
 | 우선 | 작업 | 메모 |
 |---|---|---|
+| 1 | ③ step CUDA Graph 측정 결과 | job 919131 (`graph_v1_`). 성공 기준: dynamic 대비 B=1 ≥ 4배, B=64 ≥ 1.8배 |
+| 1 | ① K 조정 | graph 모드에서 K 2–8 비교 → batch 단위 조기 종료 |
+| 2 | ②④ cache rollback, 전부 수락 구멍 | 요청별 쓰기 위치 + FlashInfer 요청별 길이 attention |
+| 3 | ⑤ fused draft 샘플링 커널 | bf16 logits에서 Gumbel-max, S4에 logits 그대로 전달 |
 | ~~1~~ | ~~`tests/test_onehot.py` 실행~~ | 11/20 RTX 3090 통과 |
 | ~~1~~ | ~~`spec_pipeline.sh` 실행 → report~~ | 11/20 RTX 3090 완료 (§5.7) |
 | 2 | 불일치 1–2건 원인 확인 | §5.5 |
 | 2 | Logits-Fused 마지막 block 병목 | 행 j sampling을 Split-Lazy처럼 분할 (Fig 2c, Fig 6b) |
 | 2 | ablation | `__expf` vs `expf`, cache hint, 내부 Philox vs 외부 uniform, last-block vs 별도 커널 |
 | 2 | Roofline | 바이트·병렬도 모델 예측 vs 측정 |
-| 1 | decoding loop: S1·S2 결과, flash_attention_2 | S3·S4 완료(§5.8). S1·S2 job 884218. flash-attn은 env에 미설치(설치 권한 필요) |
+| 3 | decoding loop: flash_attention_2 | S1–S4 완료(§5.8). flash-attn은 env에 미설치(설치 권한 필요) |
 | 3 | DFlash / EAGLE | 전용 추론 코드 필요 → `--external name=path`로 입력 파일만 넣으면 측정 가능 |
 | 3 | 트리 검증 (SpecInfer/Medusa/EAGLE tree) | 형제 후보 순차 루프 병렬화. 비교 대상 sgl-kernel `tree_speculative_sampling_target_only` |
 | 3 | S3 Python wrapper 오버헤드 | eager host 약 14 µs vs GPU 6 µs (graph 사용 시 무관) |
@@ -297,6 +309,7 @@ tag: 합성 `rtx3090_v2_`(이전 `*_v2_`와 같은 방법), 실제 logits `qwen_
 | (login2) dump job CUDA OOM → measure job `DependencyNeverSatisfied` | b25 GPU마다 Slurm 밖 죽은 프로세스가 약 13 GB 점유(GPU 격리는 정상: job마다 다른 UUID) | b25 제외, 모든 job 시작 시 GPU 사용량 기록·경고, dump job은 2 GiB 넘게 쓰여 있으면 바로 중단(`GPU_GUARD`). 실패한 dump이 남긴 일부 쌍 파일은 건너뛰고 없는 쌍만 다시 dump |
 | (login2) qwen_logits·spec_workloads measure가 B=64에서 CUDA OOM (자기 프로세스가 23 GB) | 전략마다 입력 묶음 8개를 따로 복사(B=64·V=151936에서 묶음 하나 약 0.7 GB × 전략 5–8개). A6000 48 GB에서는 들어갔으나 24 GB GPU에서 넘침 | `subset_args()`로 묶음을 한 번만 만들고 전략들이 공유(커널·vLLM 이식본 모두 입력을 읽기만 함, seed·묶음 동일). 실패 job의 부분 jsonl은 `results/_failed_oom_20261120/`로 옮김 |
 | (login2) RTX 4090 job 7개가 c00에서 시작 즉시 FAILED (ExitCode 0:53, 0초, 로그 파일 없음, 11/21 19:36) | job step이 로그 파일을 만들기 전에 실패 → c00의 노드 문제로 추정(c03에서는 같은 job이 정상 시작). c00이 다른 사용자에게 할당돼 있어 확인 못 함 | 4090은 측정하지 않기로 해 재제출 안 함. 쓸 경우 `SB_EXCLUDE_P3=c00` |
+| (login2) e2e 7B 모델 로드 OOM (b30, 11/22) | b25와 같은 증상: Slurm 밖 프로세스가 GPU에 13 GB. 측정 job은 경고만 하고 계속 진행 | b30 제외(`SB_EXCLUDE_P2=b24,b25,b30`), `e2e_pipeline.sh`에 `GPU_GUARD`(2 GiB 넘게 쓰여 있으면 중단) |
 | (login2) 256토큰 이상 ShareGPT 프롬프트 부족으로 e2e 실패 | 2000개 중 293개만 조건 만족(320개 필요) | `decode_e2e.load_prompts`가 20000개까지 살펴봄 |
 | (login2) `--mem` 없는 job이 오래 대기할 수 있음 | `DefMemPerNode=UNLIMITED` + `CR_CORE_MEMORY` | 모든 sbatch에 `--mem` |
 
