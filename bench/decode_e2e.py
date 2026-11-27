@@ -87,6 +87,7 @@ class Decoder:
     def __init__(self, draft, target, V: int, K: int):
         self.draft, self.target, self.V, self.K = draft, target, V, K
         self.record = None
+        self.sampler = None  # None: torch.multinomial. 함수(lg [B,V]) -> tok [B]로 바꿀 수 있음
         self.prof = False   # True면 단계마다 record_function 범위를 연다(GPU kernel 시간 귀속용)
         self._rf = None
 
@@ -135,7 +136,10 @@ class Decoder:
             lg = self.draft(inp, attention_mask=mask, position_ids=pos, past_key_values=self.dc,
                             use_cache=True, logits_to_keep=1).logits[:, -1, :self.V]
             self.d_logits[:, k] = lg
-            tok = torch.multinomial(torch.softmax(lg.float(), -1), 1, generator=gen_draft)  # [B,1]
+            if self.sampler is None:
+                tok = torch.multinomial(torch.softmax(lg.float(), -1), 1, generator=gen_draft)  # [B,1]
+            else:  # bench.decode_graph: graph와 같은 draft 샘플러(Gumbel-max)로 맞출 때
+                tok = self.sampler(lg)[:, None]
             cand[:, k] = tok[:, 0]
             if k < K - 1:
                 inp, pos = tok, (self.P + k + 1)[:, None]

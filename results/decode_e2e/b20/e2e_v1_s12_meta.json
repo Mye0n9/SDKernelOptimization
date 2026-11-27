@@ -1,0 +1,22 @@
+{
+  "host": "b20",
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "torch": "2.8.0+cu128",
+  "git_sha": "60e5a8b39da578bca844db707085821380b2366c",
+  "git_dirty": true,
+  "time": "2026-11-23T08:43:31+0900",
+  "prompt_len": 256,
+  "sessions": 5,
+  "steps": 32,
+  "warmup_steps": 4,
+  "strategies": [
+    "softmax+flashinfer",
+    "softmax+s1",
+    "softmax+s2"
+  ],
+  "dtype": "bfloat16",
+  "attns": [
+    "eager"
+  ],
+  "temperature": 1.0
+}

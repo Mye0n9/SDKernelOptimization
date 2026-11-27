@@ -10,7 +10,8 @@
 # 문제 노드 (2026-11-20 확인)
 #   b24: GPU 장치 파일 없음 (nvidia-smi "No devices were found")
 #   b25: Slurm 밖의 죽은 프로세스가 GPU마다 약 13 GB를 잡고 있음 → 7B dump OOM
-SB_EXCLUDE_P2=${SB_EXCLUDE_P2:-b24,b25}
+#   b30: 같은 증상(GPU에 약 13 GB, 2026-11-22 확인) → e2e 7B 모델 로드 OOM
+SB_EXCLUDE_P2=${SB_EXCLUDE_P2:-b24,b25,b30}
 SB_EXCLUDE_P3=${SB_EXCLUDE_P3:-}
 SB_CPUS=${SB_CPUS:-2}
 SB_MEM=${SB_MEM:-32G}          # measure job
