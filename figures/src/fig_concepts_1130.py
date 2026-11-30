@@ -1,0 +1,208 @@
+"""발표용 개념도 (11/30): speculative decoding 개요, 기존 loop의 순차적인 부분, 세 가지 개선의 전후.
+
+python figures/src/fig_concepts_1130.py   → figures/out/c1130_*.png / .pdf
+수치는 측정값(PROGRESS §5.8–5.10)에서 옮겼다. 그림 글자는 영어(서버에 한글 글꼴 없음).
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.patches import FancyBboxPatch  # noqa: E402
+
+OUT = Path(__file__).resolve().parents[2] / "figures" / "out"
+TEXT, TEXT2, LINE, SURF = "#191919", "#666666", "#bdbdbd", "#ffffff"
+DRAFT, TARGET, VERIFY, IDLE, MEM = "#7f9cc4", "#c4a37f", "#257de0", "#e3e3e3", "#9a9a9a"
+ACC, REJ, CORR = "#008a17", "#ec4647", "#f47230"
+OURS = "#257de0"
+
+plt.rcParams.update({"font.size": 10, "figure.facecolor": SURF, "savefig.bbox": "tight", "savefig.dpi": 200})
+
+
+def box(ax, x, y, w, h, text, fc, tc=TEXT, ec=None, fs=9, bold=False, ls="-"):
+    ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle="round,pad=0.0,rounding_size=0.06", fc=fc, ec=ec or fc, lw=1.2, ls=ls))
+    ax.text(x + w / 2, y + h / 2, text, ha="center", va="center", fontsize=fs, color=tc, weight="bold" if bold else None)
+
+
+def arrow(ax, x0, y0, x1, y1, color=TEXT2, lw=1.2):
+    ax.annotate("", (x1, y1), (x0, y0), arrowprops=dict(arrowstyle="-|>", color=color, lw=lw, shrinkA=0, shrinkB=0))
+
+
+def blank(ax, x0, x1, y0, y1):
+    ax.set_xlim(x0, x1)
+    ax.set_ylim(y0, y1)
+    ax.axis("off")
+
+
+def save(fig, name):
+    for ext in ("png", "pdf"):
+        fig.savefig(OUT / f"c1130_{name}.{ext}")
+    plt.close(fig)
+    print("wrote", OUT / f"c1130_{name}.png")
+
+
+# ----------------------------------------------------------------------------- c1 개요
+def c1_overview():
+    fig, ax = plt.subplots(figsize=(11, 4.2))
+    blank(ax, 0, 22, 0, 9)
+    ax.text(0, 8.6, "Speculative decoding: a small draft model guesses K tokens, the large target model checks them in one pass",
+            fontsize=11.5, weight="bold", color=TEXT, va="top")
+    # 1) draft
+    ax.text(0.2, 7.2, "1  Draft (small model, K sequential forwards)", fontsize=10, weight="bold", color=TEXT)
+    box(ax, 0.2, 5.6, 1.6, 1.0, "context\n\"The cat\"", "#f2f2f2", fs=8.5)
+    toks = ["sat", "on", "a", "mat"]
+    for i, t in enumerate(toks):
+        x = 2.4 + i * 1.7
+        arrow(ax, x - 0.55, 6.1, x - 0.05, 6.1)
+        box(ax, x, 5.6, 1.3, 1.0, f"d{i + 1}\n\"{t}\"", DRAFT, tc=SURF, fs=8.5)
+    ax.text(2.4, 5.2, "each draft token needs one more draft forward  ->  K steps in a row", fontsize=8.5, color=TEXT2)
+    # 2) target
+    ax.text(10.0, 7.2, "2  Target (large model, ONE forward over K+1 positions)", fontsize=10, weight="bold", color=TEXT)
+    box(ax, 10.0, 5.6, 6.3, 1.0, "target forward on [x, d1..d4]\n-> logits for K+1 = 5 positions", TARGET, tc=SURF, fs=8.5)
+    arrow(ax, 9.0, 6.1, 9.95, 6.1)
+    # 3) verify
+    ax.text(0.2, 4.0, "3  Verification (logits -> tokens, exact: output distribution = target model)", fontsize=10, weight="bold", color=TEXT)
+    steps = [("d1 \"sat\"", "accept\np/q >= u", ACC), ("d2 \"on\"", "accept", ACC), ("d3 \"a\"", "reject", REJ),
+             ("d4 \"mat\"", "not checked", "#cfcfcf")]
+    for i, (t, r, c) in enumerate(steps):
+        x = 0.2 + i * 2.6
+        box(ax, x, 2.3, 2.2, 1.2, f"{t}\n{r}", c, tc=SURF if c != "#cfcfcf" else TEXT2, fs=8.5)
+        if i < 3:
+            arrow(ax, x + 2.2, 2.9, x + 2.6, 2.9)
+    box(ax, 10.9, 2.3, 3.4, 1.2, "correction token\nfrom max(p - q, 0)", CORR, tc=SURF, fs=8.5)
+    arrow(ax, 10.2, 2.9, 10.85, 2.9, color=CORR)
+    ax.text(0.2, 1.75, "first rejection stops the chain; if all K accepted, one bonus token is sampled from p", fontsize=8.5, color=TEXT2)
+    # 결과
+    box(ax, 15.2, 2.3, 6.6, 1.2, "output: \"sat on\" + correction\n= 3 tokens for 1 target forward", "#f2f2f2", fs=8.8, bold=True)
+    arrow(ax, 14.45, 2.9, 15.15, 2.9)
+    ax.text(15.2, 1.75, "speed-up comes from fewer target forwards", fontsize=8.5, color=TEXT2)
+    ax.text(0.2, 0.5, "This project: make step 3 (verification) and the whole step loop fast on the GPU, without changing the output distribution.",
+            fontsize=9.5, color=TEXT, style="italic")
+    save(fig, "c1_sd_overview")
+
+
+# ----------------------------------------------------------------------------- c2 기존 loop의 순차적인 부분
+def c2_sequential():
+    fig = plt.figure(figsize=(11.5, 6.2))
+    ax = fig.add_axes([0.0, 0.42, 1.0, 0.55])
+    blank(ax, -3.5, 240, -0.4, 4.2)
+    ax.text(-3.5, 4.15, "Baseline loop (HF-style, K=8, B=1): one step = 234 ms, but the GPU computes only 45 ms of it",
+            fontsize=11.5, weight="bold", color=TEXT, va="top")
+    # GPU 행: draft 8개 + target + verify, 사이사이 idle (측정: draft 35.8, target 8.9, verify 0.19, idle 189.2 ms)
+    segs = [("draft", 35.8 / 8, DRAFT)] * 8 + [("target", 8.9, TARGET), ("verify", 0.6, VERIFY)]
+    idle_each = 189.2 / len(segs)
+    x = 0
+    ax.text(-0.5, 2.35, "GPU", ha="right", va="center", fontsize=9.5, weight="bold", color=TEXT)
+    ax.text(-0.5, 1.15, "CPU", ha="right", va="center", fontsize=9.5, weight="bold", color=TEXT)
+    for i, (name, w, c) in enumerate(segs):
+        ax.add_patch(plt.Rectangle((x, 2.0), idle_each, 0.7, fc=IDLE, ec=SURF, lw=1))
+        x += idle_each
+        ax.add_patch(plt.Rectangle((x, 2.0), w, 0.7, fc=c, ec=SURF, lw=0.6))
+        if name == "draft":
+            ax.text(x + w / 2, 2.9, f"d{i + 1}", ha="center", fontsize=8, color=TEXT)
+        elif name == "target":
+            ax.text(x + w / 2, 2.9, "target", ha="center", fontsize=8, color=TEXT)
+        else:
+            ax.text(x + w / 2, 2.9, "verify", ha="center", fontsize=8, color=VERIFY, weight="bold")
+        x += w
+        # CPU: 그 구간 동안 kernel을 하나씩 launch (빗금 대신 촘촘한 눈금)
+    ax.add_patch(plt.Rectangle((0, 0.8), x, 0.7, fc="#f6f6f6", ec=LINE, lw=0.8))
+    for t in range(0, int(x), 2):
+        ax.plot([t, t], [0.85, 1.45], color="#9a9a9a", lw=0.6)
+    ax.text(x / 2, 0.45, "CPU launches ~11,000 kernels one by one (1,459 per generated token) and syncs 6-7 times per token",
+            ha="center", fontsize=8.8, color=TEXT2)
+    ax.annotate("GPU idle (waiting for CPU): 189 ms = 81%", (60, 2.0), xytext=(60, 3.55), fontsize=9, color=TEXT, ha="center",
+                arrowprops=dict(arrowstyle="-", color=TEXT2, lw=0.8))
+    ax.text(x + 2, 2.35, f"{x:.0f} ms", va="center", fontsize=9, color=TEXT)
+    # 아래: 세 가지 순차적인 부분
+    ax2 = fig.add_axes([0.0, 0.0, 1.0, 0.4])
+    blank(ax2, 0, 30, 0, 10)
+    cards = [
+        ("Sequential part 1: the step loop", DRAFT,
+         ["K draft forwards must run one after another", "each forward = ~1,200 small kernels,", "launched one by one from Python (CPU-bound)",
+          "-> fixed by: whole-step CUDA Graph"]),
+        ("Sequential part 2: verification", VERIFY,
+         ["softmax writes FP32 p, q for all 2K+1 rows,", "then the sampler reads them back:", "accept loop -> first rejection -> residual scan",
+          "-> fixed by: Logits-Fused kernel (S4)"]),
+        ("Wasted sequential work: K", ACC,
+         ["with K=8 only ~2.9 drafts are accepted:", "61% of the sequential draft forwards", "are thrown away every step",
+          "-> fixed by: choosing K (K=2)"]),
+    ]
+    for i, (title, c, lines) in enumerate(cards):
+        x0 = 0.3 + i * 10
+        ax2.add_patch(FancyBboxPatch((x0, 0.3), 9.3, 9.0, boxstyle="round,pad=0,rounding_size=0.25", fc="#fafafa", ec=c, lw=1.6))
+        ax2.text(x0 + 0.4, 8.4, title, fontsize=10, weight="bold", color=TEXT, va="top")
+        for j, l in enumerate(lines):
+            ax2.text(x0 + 0.4, 6.6 - j * 1.5, l, fontsize=9, color=TEXT if j < 3 else c, weight="bold" if j == 3 else None,
+                     va="top")
+    save(fig, "c2_sequential_parts")
+
+
+# ----------------------------------------------------------------------------- c3 세 가지 개선 전후
+def c3_fixes():
+    fig = plt.figure(figsize=(12, 8.2))
+    # (a) CUDA Graph
+    ax = fig.add_axes([0.0, 0.66, 1.0, 0.33])
+    blank(ax, -40, 250, -0.2, 5)
+    ax.text(-40, 4.9, "(a) Whole-step CUDA Graph: launch the step once, GPU stays busy", fontsize=11.5, weight="bold", color=TEXT, va="top")
+    for y, lab, wall, busy in ((3.0, "before (B=1, K=8)", 234, 45), (1.2, "after", 41, 41)):
+        ax.text(-2, y + 0.35, lab, ha="right", va="center", fontsize=9, color=TEXT)
+        ax.add_patch(plt.Rectangle((0, y), wall, 0.7, fc=IDLE if wall != busy else VERIFY, ec=SURF))
+        if wall != busy:
+            n = 10
+            for i in range(n):
+                ax.add_patch(plt.Rectangle((i * wall / n + wall / n - busy / n, y), busy / n, 0.7, fc=VERIFY, ec=SURF, lw=0.4))
+        ax.text(wall + 3, y + 0.35, f"{wall} ms" + ("  (GPU busy 45 ms)" if wall != busy else "  = 5.7x faster step"),
+                va="center", fontsize=9, color=TEXT)
+    ax.text(0, 0.35, "CPU: 1,459 kernel launches + 6.6 syncs per token  ->  0.8 launches + 0 syncs per token "
+            "(all state updates stay on the GPU)", fontsize=8.8, color=TEXT2)
+    # (b) Logits-Fused
+    ax = fig.add_axes([0.0, 0.31, 1.0, 0.33])
+    blank(ax, 0, 30, 0, 10)
+    ax.text(0, 9.8, "(b) Logits-Fused verification (S4): never write probabilities", fontsize=11.5, weight="bold", color=TEXT, va="top")
+    ax.text(0, 8.2, "before", fontsize=9.5, weight="bold", color=TEXT2)
+    box(ax, 0, 6.2, 3.2, 1.4, "logits (bf16)\n[B, 2K+1, V]", "#f2f2f2", fs=8.5)
+    box(ax, 4.2, 6.2, 3.4, 1.4, "FP32 cast + softmax\n(4 kernels)", MEM, tc=SURF, fs=8.5)
+    box(ax, 8.6, 6.2, 4.4, 1.4, "FP32 p, q written to DRAM\n0.96 GiB extra (B=64)", "#d9d9d9", fs=8.5, ec=REJ, ls="--")
+    box(ax, 14.0, 6.2, 3.6, 1.4, "sampler re-reads\n(FlashInfer)", MEM, tc=SURF, fs=8.5)
+    box(ax, 18.6, 6.2, 2.4, 1.4, "tokens", "#f2f2f2", fs=8.5)
+    for x0, x1 in ((3.2, 4.2), (7.6, 8.6), (13.0, 14.0), (17.6, 18.6)):
+        arrow(ax, x0, 6.9, x1, 6.9)
+    ax.text(21.6, 6.9, "4.48 ms, DRAM 3,575 MiB\n(B=64, K=8)", va="center", fontsize=9, color=TEXT)
+    ax.text(0, 4.6, "after", fontsize=9.5, weight="bold", color=OURS)
+    box(ax, 0, 2.6, 3.2, 1.4, "logits (bf16)\n[B, 2K+1, V]", "#f2f2f2", fs=8.5)
+    box(ax, 4.2, 2.6, 12.8, 1.4, "1 fused kernel: chunked online softmax (max, sum-exp)\n-> log-domain accept -> sample only row j",
+        OURS, tc=SURF, fs=8.5)
+    box(ax, 18.6, 2.6, 2.4, 1.4, "tokens", "#f2f2f2", fs=8.5)
+    arrow(ax, 3.2, 3.3, 4.2, 3.3)
+    arrow(ax, 17.0, 3.3, 18.6, 3.3)
+    ax.text(21.6, 3.3, "0.49 ms (9.1x), DRAM 371 MiB\n0 extra memory", va="center", fontsize=9, color=TEXT, weight="bold")
+    ax.text(0, 1.2, "Small B: the probability-input kernel also splits the one rejected row across many blocks "
+            "(Split-Lazy, S3): FlashInfer uses 1 of 82 SMs at B=1 (96 µs) vs S3 50% SM active (10.5 µs).",
+            fontsize=8.8, color=TEXT2)
+    # (c) K
+    ax = fig.add_axes([0.0, 0.0, 1.0, 0.29])
+    blank(ax, 0, 30, 0, 10)
+    ax.text(0, 9.8, "(c) Choosing K: stop paying for drafts that get rejected", fontsize=11.5, weight="bold", color=TEXT, va="top")
+    for y, K, acc, lab in ((6.2, 8, 2.9, "K=8"), (2.6, 2, 1.3, "K=2")):
+        ax.text(0, y + 0.7, lab, fontsize=10, weight="bold", color=TEXT, va="center")
+        for i in range(K):
+            ok = i < int(round(acc))
+            box(ax, 1.6 + i * 1.5, y, 1.3, 1.4, "acc" if ok else "waste", ACC if ok else "#d9d9d9",
+                tc=SURF if ok else TEXT2, fs=8)
+        ax.text(1.6 + K * 1.5 + 0.4, y + 0.7, f"avg accepted {acc}  ->  {acc + 1:.1f} tokens / step", va="center", fontsize=9, color=TEXT)
+    ax.text(21.5, 6.9, "graph loop, B=1:  97 tokens/s", va="center", fontsize=9.5, color=TEXT)
+    ax.text(21.5, 3.3, "graph loop, B=1:  148 tokens/s (1.5x)", va="center", fontsize=9.5, color=OURS, weight="bold")
+    ax.text(0, 1.0, "Acceptance follows alpha(1 - alpha^K)/(1 - alpha) with alpha = 0.77: shorter K loses few accepted tokens "
+            "but saves many draft forwards.", fontsize=8.8, color=TEXT2)
+    save(fig, "c3_three_fixes")
+
+
+if __name__ == "__main__":
+    OUT.mkdir(parents=True, exist_ok=True)
+    c1_overview()
+    c2_sequential()
+    c3_fixes()
