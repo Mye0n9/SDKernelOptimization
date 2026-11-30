@@ -232,8 +232,8 @@ class StaticDecoder:
         torch.cuda.synchronize()
         self.graph = g
 
-    def run(self):
-        if self.graph is not None:
+    def run(self, use_graph: bool = True):
+        if use_graph and self.graph is not None:
             self.graph.replay()
         else:
             self.step()
@@ -274,10 +274,11 @@ def run_dynamic(draft, target, V, K, prompt, verify: Verify, steps, seed):
     return wall, gpu, int((n + 1).sum()), float(n.mean())
 
 
-def run_static(dec: StaticDecoder, prompt, steps, seed):
+def run_static(dec: StaticDecoder, prompt, steps, seed, use_graph: bool):
+    """static(graph 없이 step 직접 실행)과 graph(replay)는 같은 decoder·같은 cache를 쓴다."""
     dec.prefill(prompt, seed)
     for _ in range(WARMUP_STEPS):
-        dec.run()
+        dec.run(use_graph)
     torch.cuda.synchronize()
     dec.tok_sum.zero_()
     dec.acc_sum.zero_()
@@ -285,7 +286,7 @@ def run_static(dec: StaticDecoder, prompt, steps, seed):
     t0 = time.perf_counter()
     e0.record()
     for _ in range(steps):
-        dec.run()
+        dec.run(use_graph)
     e1.record()
     torch.cuda.synchronize()
     wall = time.perf_counter() - t0
@@ -310,10 +311,11 @@ def check(pair: str, B: int, K: int, steps: int, fp32: bool, attn: str):
         if mode == "graph":
             dec.capture(prompt, seed=0)
         dec.prefill(prompt, seed=0)
+        use_graph = mode == "graph"
         seqs = [prompt[b, :-1].tolist() for b in range(B)]
         full_acc = 0
         for i in range(steps):
-            dec.run()
+            dec.run(use_graph)
             torch.cuda.synchronize()
             tinp, n = dec.r_tinp.cpu(), dec.n.cpu()
             full_acc += int((n == K).sum())
@@ -358,16 +360,14 @@ def measure(tag, pairs, Bs, Ks, steps, strategies, modes, attn):
             prompts_all = E.load_prompts(tok, max(Bs) * SESSIONS).cuda()
             for K, B in itertools.product(Ks, Bs):
                 for s in strategies:
-                    decs = {}
+                    dec = None
                     try:
                         verify = Verify(s, B, K)
-                        for m in modes:
-                            if m == "dynamic":
-                                continue
-                            d = StaticDecoder(draft, target, V, K, B, max_len_for(K, steps), verify, attn)
-                            if m == "graph":
-                                d.capture(prompts_all[:B], seed=0)
-                            decs[m] = d
+                        # static과 graph는 decoder 하나(StaticCache 한 벌)를 같이 쓴다: 7B·B=64에서 cache 두 벌이면 OOM(11/27)
+                        if "static" in modes or "graph" in modes:
+                            dec = StaticDecoder(draft, target, V, K, B, max_len_for(K, steps), verify, attn)
+                            if "graph" in modes:
+                                dec.capture(prompts_all[:B], seed=0)
                         for sess in range(SESSIONS):
                             prompt = prompts_all[sess * B:(sess + 1) * B]
                             order = modes[:]
@@ -377,7 +377,7 @@ def measure(tag, pairs, Bs, Ks, steps, strategies, modes, attn):
                                 if m == "dynamic":
                                     wall, gpu, ntok, acc = run_dynamic(draft, target, V, K, prompt, verify, steps, seed)
                                 else:
-                                    wall, gpu, ntok, acc = run_static(decs[m], prompt, steps, seed)
+                                    wall, gpu, ntok, acc = run_static(dec, prompt, steps, seed, use_graph=(m == "graph"))
                                 row = {"host": host, "gpu": gpu_name, "pair": pair, "attn": attn, "B": B, "K": K,
                                        "strategy": s, "mode": m, "session": sess, "steps": steps, "wall_s": wall,
                                        "gpu_ms": gpu, "tokens": ntok, "mean_accept": acc}
@@ -390,9 +390,9 @@ def measure(tag, pairs, Bs, Ks, steps, strategies, modes, attn):
                         f.write(json.dumps({"host": host, "gpu": gpu_name, "pair": pair, "attn": attn, "B": B, "K": K,
                                             "strategy": s, "oom": True}) + "\n")
                     finally:
-                        for d in decs.values():
-                            d.graph = None
-                        decs.clear()
+                        if dec is not None:
+                            dec.graph = None
+                        dec = None
                         torch.cuda.empty_cache()
             del draft, target
             torch.cuda.empty_cache()
