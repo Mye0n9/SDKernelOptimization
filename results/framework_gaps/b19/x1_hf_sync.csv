@@ -1,0 +1,4 @@
+impl,tokens,cudaLaunchKernel,cudaMemcpyAsync,cudaStreamSynchronize,aten::_local_scalar_dense,cudaDeviceSynchronize,aten::_local_scalar_dense_per_token,cudaDeviceSynchronize_per_token,cudaGraphLaunch,cudaGraphLaunch_per_token,cudaLaunchKernel_per_token,cudaMemcpyAsync_per_token,cudaStreamSynchronize_per_token
+hf_assisted_generate,128,186710,4166,1191,840,2,6.5625,0.015625,0,0.0,1458.671875,32.546875,9.3046875
+ours_dynamic_fi,119,325920,5440,224,224,2,1.8823529411764706,0.01680672268907563,0,0.0,2738.823529411765,45.714285714285715,1.8823529411764706
+ours_graph_s4,76,64,0,0,0,2,0.0,0.02631578947368421,32,0.42105263157894735,0.8421052631578947,0.0,0.0
