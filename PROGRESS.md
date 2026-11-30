@@ -254,6 +254,8 @@ graph의 step 시간 배율 (dynamic 대비, 검증 전략 3개 모두 비슷):
 
 **X3 검증 단계 추가 메모리** (`x3_verify_memory.csv`): B=64·K=8에서 Softmax + FlashInfer 965 MiB, Softmax + vLLM 1039 MiB, **S4 0 MiB**(B=256에서도 0.1 MiB). softmax 방식은 FP32 확률 텐서 이론값의 약 1.5배(FP32 변환 복사본). one-hot FlashInfer도 dense와 같음.
 
+**X4 최신 소스 확인** (웹, 11/30): FlashInfer v0.7.6(최신)도 chain sampling은 요청당 block 1개·확률 입력 그대로. vLLM main은 rejection sampler를 `vllm/v1/worker/gpu/spec_decode/`로 옮기며 lazy(수락 먼저) + 거부 위치만 vocab 1024 단위 분할 재샘플 + logits 기반(block별 max·Σexp, softmax 없음) + 커널 안 Gumbel로 바뀜(FP32 logits 버퍼는 있음). 우리 비교 대상 vLLM(5689c27)은 예전 구조 → 발표·보고서에서 버전을 명시하고, 최신 vLLM이 같은 설계 방향으로 바뀐 것을 근거로 쓴다.
+
 **X5 전체 decoding 시간** (`results/framework_gaps/b14/x5_e2e_summary.csv`, 요청당 새 토큰 128개, prompt 처리 포함, graph capture 제외, 세션 5회):
 
 | B | 구현 | 전체 시간 | 배율 |

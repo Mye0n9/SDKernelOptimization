@@ -31,7 +31,7 @@
 
 | # | 대상 | 못하는 점 | 근거 | 우리가 고친 점 | 테스트 | 결과 |
 |---|---|---|---|---|---|---|
-| G1 | **vLLM** rejection sampler (v1, `5689c27`) | 수락 여부를 알기 전에 모든 (요청, 위치)의 보정 토큰을 미리 뽑는다(eager). 필요한 양의 약 K배를 읽고, 난수 노이즈 [B,V]도 2번 만든다. 호출 하나에 kernel 9–10개 | (코드) `rejection_sampler.py:544`, `:1071`, P1 trace. (측정) B=64 K=8 V=151936: 1292 µs, eager host 220 µs | 수락 판정을 먼저 하고 거부된 행 하나만 처리(Lazy, S2), 그 행을 여러 block으로 나눔(Split-Lazy, S3). kernel 1개 | E2·E3 커널 비교, FP64 reference 대조 | S3 102 µs → vLLM 대비 12.6배 (B=64). ncu(X2): vLLM DRAM 읽기 884 MiB vs FlashInfer 110 MiB vs S3 76 MiB |
+| G1 | **vLLM** rejection sampler (v1, `5689c27` = 우리 비교 대상. **최신 main에서는 구조가 바뀜, X4**) | 수락 여부를 알기 전에 모든 (요청, 위치)의 보정 토큰을 미리 뽑는다(eager). 필요한 양의 약 K배를 읽고, 난수 노이즈 [B,V]도 2번 만든다. 호출 하나에 kernel 9–10개 | (코드) `rejection_sampler.py:544`, `:1071`, P1 trace. (측정) B=64 K=8 V=151936: 1292 µs, eager host 220 µs | 수락 판정을 먼저 하고 거부된 행 하나만 처리(Lazy, S2), 그 행을 여러 block으로 나눔(Split-Lazy, S3). kernel 1개 | E2·E3 커널 비교, FP64 reference 대조 | S3 102 µs → vLLM 대비 12.6배 (B=64). ncu(X2): vLLM DRAM 읽기 884 MiB vs FlashInfer 110 MiB vs S3 76 MiB |
 | G2 | **FlashInfer** `chain_speculative_sampling` (0.7.2.post1) | (a) 요청 하나에 block 하나(grid=[B]) → B=1이면 SM 82개 중 1개만 일함. (b) 확률 입력만 받아 softmax를 밖에서 해야 함 | (코드) `sampling.cuh` ChainSpeculativeSampling. (측정) B=1: 읽는 양 2 MiB 이하인데 66 µs | (a) Split-Lazy: G = SM 수 기준 자동 분할. (b) Logits-Fused(S4): logits에서 바로 online softmax, FP32 확률 텐서 없음 | E2·E3, B=1–64 | (a) ncu(X2): FlashInfer B=1 grid 1·SM 활성 1.2%·96 µs ↔ S3 grid 128·SM 활성 49.9%·10.5 µs. (b) 아래 G3 |
 | G3 | **softmax + 기존 sampler** (vLLM·FlashInfer 공통 사용 방식) | 검증 시간의 대부분이 sampling이 아니라 확률 텐서 생성. FP32 q·p 텐서가 메모리도 차지 | (측정) softmax가 검증 시간의 64%(B=1) → 96%(B=64). 7B·B=64·K=8에서 softmax 기반 두 전략은 OOM, S4만 실행 | S4 Logits-Fused | E1 분해, E3, E5(메모리 관찰) | 실제 workload geomean B=1 4.4배, B=64 9.7배. ncu(X2): DRAM 읽기 2315 → 369 MiB, 쓰기 1259 → 2 MiB. 메모리(X3): B=64·K=8 검증 단계 추가 965 MiB → 0 MiB |
 | G4 | **FlashInfer**의 n-gram(결정적) draft 처리 | draft 확률 텐서가 필요해, q가 one-hot이어도 [B,K,V] 텐서를 만들어 넘겨야 함 | (코드) API가 `draft_probs` 필수. (측정) n-gram workload에서 dense 경로 S3도 B=64 1.07배뿐 | one-hot 전용 경로: draft 행을 읽지 않음(S1–S4 모두) | E3 n-gram workload 3개, J2 | 커널: S3 one-hot B=64 7.7–8.0배, S4 one-hot 10.5–10.8배. step(J2·J3): S4 one-hot 3.5% 단축(B=64 K=8). 메모리: one-hot FlashInfer도 965 MiB, S4 one-hot 0 MiB |
@@ -47,6 +47,11 @@
 - **결론**: 표 전체를 결과 열까지 채워 다시 보여 준다.
 
 숫자 주의: "HF 대비"는 반드시 **HF 공식 assisted generation 대비**(X1·X5)로 말한다. 우리 dynamic loop는 HF 공식보다 B=1에서 약 1.5배 느려, 그 대비 배율(예: 4.9배)을 쓰면 과장이 된다.
+
+**X4 (11/30, 최신 소스 확인)**:
+- FlashInfer 최신 v0.7.6(2026-11-25): `ChainSpeculativeSampling`은 여전히 `dim3 nblks(batch_size)`(요청당 block 1개), API는 여전히 확률 입력 → **G2·G4 주장은 최신에도 유효**.
+- vLLM main: rejection sampler가 `vllm/v1/worker/gpu/spec_decode/rejection_sampler{,_utils}.py`로 옮겨지며 **수락 판정 먼저(`_rejection_kernel[(num_reqs,)]`) → 거부 위치 하나만 vocab 분할 재샘플(`_resample_kernel[(num_reqs, cdiv(V,1024))]`)**, softmax 없이 block별 max·Σexp(logits 기반), 커널 안 Gumbel 난수, one-hot draft 경로로 바뀜. 단 FP32 target logits 버퍼(`apply_sampling_params`, chunk 상한 1 GiB)는 만든다.
+- 따라서 **G1은 "우리가 비교한 vLLM 버전(5689c27)"의 한계**로만 말하고, "최신 vLLM도 lazy·vocab 분할·logits 기반으로 옮겨 왔다 = 우리 설계 방향과 같은 결론"으로 연결한다. 최신 vLLM 커널과의 직접 비교는 하지 않았다(한계).
 
 말하지 않을 것: "vLLM보다 decoding이 빠르다"(엔진 전체는 안 잼), "CUDA Graph·StaticCache를 새로 제안했다"(이미 있는 기법). 말할 것: "검증 단계는 기존 커널보다 빠르고, HF 기반 연구 loop의 구조적 한계를 speculative decoding에 맞게 고쳐 처리량을 수 배 올렸다."
 
@@ -173,6 +178,20 @@
 | F4 | fig3/fig4를 RTX 3090 데이터로 다시 | `FIG_GPUS=RTX3090 PL=<plugin> bash figures/make_all.sh` | 플러그인 경로가 없으면 matplotlib 기본 스타일로 대체 필요(PROGRESS §7.4) |
 
 ---
+
+### 2.1 만든 그림 (11/30, `figures/out/r1130_*.png|pdf`, `python figures/src/fig_results_1130.py`, base anaconda Python으로 실행)
+| 파일 | 내용 | 쓸 슬라이드 |
+|---|---|---|
+| r1130_f1_kernel_speedup | 전략별 커널 배율 vs B (실제 workload 8개 geomean) | S8 (G1·G2·G3) |
+| r1130_f2_verify_breakdown | 검증 단계 = softmax 64–96% + sampler, S4 대비 | S3 (G3) |
+| r1130_f3_ncu | B=1 SM 활성 비율(FlashInfer 1.2% vs S3 49.9%), B=64 DRAM 트래픽 | S3·S8 (G1·G2·G3) |
+| r1130_f4_step_breakdown | HF 구조 loop의 step 분해: 검증은 얇고 GPU 대부분 대기 | S12 (G5) |
+| r1130_f5_k_sweep | K별 처리량(dynamic vs graph), 최적 K=2 | G7 |
+| r1130_f6_ladder | 누적 배율 L0→L3 (B=1 8.0배, B=64 2.67배, 95% CI) | 결론 직전 |
+| r1130_f7_e2e_time | 요청당 128토큰 전체 시간: HF 공식 3.84 s → 1.00 s (3.76배) | 결론 (G5) |
+| r1130_f8_memory | 검증 단계 추가 메모리: softmax 방식 vs S4 0 GiB | G3 |
+
+그림 글자는 영어(서버에 한글 글꼴 없음). 색은 엔티티 고정: S4 파랑, S3 주황, S2 청록, S1 노랑, 기준선 회색.
 
 ## 3. 발표 전까지 채울 것 (우선순위)
 
