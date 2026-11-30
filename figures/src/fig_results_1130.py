@@ -1,0 +1,295 @@
+"""발표용 결과 그림 (11/30). research-loop 플러그인 없이 matplotlib만 쓴다.
+
+python figures/src/fig_results_1130.py   → figures/out/r1130_*.png / .pdf
+
+색: 검증된 기본 팔레트를 고정 순서로 엔티티에 붙인다(그림마다 같은 엔티티 = 같은 색).
+기준선(FlashInfer, HF, 기존 loop)은 중립 회색. 서버에 한글 글꼴이 없어 그림 글자는 영어.
+"""
+from __future__ import annotations
+
+import csv
+import glob
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+OUT = ROOT / "figures" / "out"
+R = ROOT / "results"
+
+# 팔레트 (references/palette.md 기본값, light)
+TEXT, TEXT2, GRID, SURF = "#191919", "#666666", "#e6e6e6", "#ffffff"
+BASE = "#9a9a9a"          # 기준선(중립)
+BASE_DARK = "#6b6b6b"
+C = {"s4": "#257de0", "s3": "#f47230", "s2": "#00b894", "s1": "#f2a600"}  # 엔티티 고정
+NAME = {"s1": "S1 Fused-Eager", "s2": "S2 Lazy", "s3": "S3 Split-Lazy", "s4": "S4 Logits-Fused"}
+
+plt.rcParams.update({
+    "font.size": 10, "axes.edgecolor": GRID, "axes.labelcolor": TEXT2, "xtick.color": TEXT2, "ytick.color": TEXT2,
+    "axes.titlesize": 11, "axes.titleweight": "bold", "axes.titlecolor": TEXT, "axes.titlelocation": "left",
+    "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.8, "axes.axisbelow": True,
+    "axes.spines.top": False, "axes.spines.right": False, "figure.facecolor": SURF, "axes.facecolor": SURF,
+    "legend.frameon": False, "legend.fontsize": 9, "savefig.bbox": "tight", "savefig.dpi": 200,
+})
+
+
+def rows(path):
+    with open(path) as f:
+        return list(csv.DictReader(f))
+
+
+def save(fig, name, note, y=-0.02):
+    import textwrap
+    fig.text(0.0, y, "\n".join(textwrap.wrap(note.strip(), 120)), fontsize=7.5, color=TEXT2, ha="left", va="top")
+    for ext in ("png", "pdf"):
+        fig.savefig(OUT / f"r1130_{name}.{ext}")
+    plt.close(fig)
+    print("wrote", OUT / f"r1130_{name}.png")
+
+
+def bar_labels(ax, bars, fmt, color=TEXT, pad=3, size=8.5):
+    for b in bars:
+        h = b.get_height()
+        ax.annotate(fmt(h), (b.get_x() + b.get_width() / 2, h), xytext=(0, pad), textcoords="offset points",
+                    ha="center", va="bottom", fontsize=size, color=color)
+
+
+# ----------------------------------------------------------------------------- F1 커널 배율 vs B
+def f1_kernel_speedup():
+    rs = []
+    for p in glob.glob(str(R / "spec_workloads/b*/sw_v1_*compare_summary.csv")):
+        rs += [r for r in rows(p) if r["kind"] == "dense" and r["K"] == "8" and r["l2"] == "cold"]
+    Bs = [1, 4, 16, 64]
+    geo = {s: [] for s in C}
+    for B in Bs:
+        per = {}
+        for r in rs:
+            if int(r["B"]) == B:
+                per.setdefault(r["workload"], {}).setdefault(r["strategy"], []).append(float(r["median_ms"]))
+        for s in C:
+            base = "softmax+flashinfer" if s == "s4" else "flashinfer"
+            x = [np.median(d[base]) / np.median(d[s]) for d in per.values() if s in d and base in d]
+            geo[s].append(float(np.exp(np.mean(np.log(x)))))
+    fig, ax = plt.subplots(figsize=(6.4, 3.9))
+    ax.axhline(1, color=BASE_DARK, lw=1, ls="--")
+    ax.text(20, 0.93, "baseline = 1x", color=TEXT2, fontsize=8, va="top")
+    for s in ["s4", "s3", "s2", "s1"]:
+        ax.plot(Bs, geo[s], color=C[s], lw=2, marker="o", ms=6, label=NAME[s])
+        ax.annotate(f"{NAME[s]}  {geo[s][-1]:.2f}x", (Bs[-1], geo[s][-1]), xytext=(6, 0), textcoords="offset points",
+                    va="center", fontsize=8.5, color=TEXT)
+    ax.set_xscale("log", base=2)
+    ax.set_yscale("log")
+    ax.set_xticks(Bs, [str(b) for b in Bs])
+    ax.set_yticks([0.2, 0.5, 1, 2, 5, 10], ["0.2x", "0.5x", "1x", "2x", "5x", "10x"])
+    ax.set_xlabel("batch size B")
+    ax.set_ylabel("speedup vs baseline (log)")
+    ax.set_title("Verification kernel speedup (real draft workloads, geomean of 8)")
+    ax.legend(loc="lower left")
+    ax.set_xlim(0.8, 64 * 3.2)
+    save(fig, "f1_kernel_speedup", "RTX 3090, K=8, V=151936, cold L2, CUDA Graph time. S1-S3 vs FlashInfer; S4 vs Softmax + FlashInfer. "
+         "Source: results/spec_workloads/")
+
+
+# ----------------------------------------------------------------------------- F2 검증 단계 분해
+def f2_verify_breakdown():
+    d = {}
+    for r in rows(R / "overhead/b01/breakdown.csv"):
+        if r["K"] == "8" and r["V"] == "151936":
+            d[(int(r["B"]), r["strategy"])] = float(r["graph_us"])
+    Bs = [1, 4, 16, 64]
+    tot = np.array([d[(B, "softmax+flashinfer")] for B in Bs])
+    smp = np.array([d[(B, "flashinfer")] for B in Bs])
+    sm = tot - smp
+    s4 = np.array([d[(B, "s4")] for B in Bs])
+    x = np.arange(len(Bs))
+    fig, ax = plt.subplots(figsize=(6.4, 3.9))
+    w = 0.36
+    b1 = ax.bar(x - w / 2 - 0.01, sm, w, color=BASE_DARK, label="softmax (prob. tensors)")
+    ax.bar(x - w / 2 - 0.01, smp, w, bottom=sm + tot.max() * 0.004, color=BASE, label="sampler (FlashInfer)")
+    b3 = ax.bar(x + w / 2 + 0.01, s4, w, color=C["s4"], label=NAME["s4"])
+    for i in range(len(Bs)):
+        ax.annotate(f"softmax {sm[i] / tot[i] * 100:.0f}%", (x[i] - w / 2, tot[i]), xytext=(0, 3),
+                    textcoords="offset points", ha="center", fontsize=8, color=TEXT)
+        ax.annotate(f"{tot[i] / s4[i]:.1f}x", (x[i] + w / 2, s4[i]), xytext=(0, 3), textcoords="offset points",
+                    ha="center", fontsize=8.5, color=TEXT, weight="bold")
+    ax.set_yscale("log")
+    ax.set_xticks(x, [f"B={b}" for b in Bs])
+    ax.set_ylabel("time per verification (µs, log)")
+    ax.set_title("Where verification time goes: softmax dominates")
+    ax.legend(loc="upper left")
+    save(fig, "f2_verify_breakdown", "RTX 3090, K=8, V=151936, CUDA Graph replay time. Left bar: Softmax + FlashInfer split into softmax and sampler; "
+         "right bar: S4 (logits in, no probability tensors). Source: results/overhead/b01/")
+
+
+# ----------------------------------------------------------------------------- F3 ncu
+def f3_ncu():
+    d = {(r["strategy"], int(r["B"])): r for r in rows(R / "framework_gaps/b19/x2_ncu_summary.csv")}
+    fig, (a, b) = plt.subplots(1, 2, figsize=(9.2, 3.7), gridspec_kw={"wspace": 0.35})
+    names = [("flashinfer", "FlashInfer", BASE), ("s2", NAME["s2"], C["s2"]), ("s3", NAME["s3"], C["s3"])]
+    v = [float(d[(s, 1)]["sm_active_pct"]) for s, _, _ in names]
+    t = [float(d[(s, 1)]["time_us"]) for s, _, _ in names]
+    bars = a.bar(range(3), v, color=[c for *_, c in names], width=0.6)
+    for i, br in enumerate(bars):
+        a.annotate(f"{v[i]:.1f}%\n{t[i]:.0f} µs\ngrid {d[(names[i][0], 1)]['main_grid']}", (br.get_x() + br.get_width() / 2, v[i]),
+                   xytext=(0, 3), textcoords="offset points", ha="center", fontsize=8, color=TEXT)
+    a.set_xticks(range(3), [n for _, n, _ in names], fontsize=8.5)
+    a.set_ylim(0, 75)
+    a.set_ylabel("SM active (% of peak)")
+    a.set_title("B=1: FlashInfer uses 1 of 82 SMs")
+    names2 = [("vllm", "vLLM (5689c27)", BASE), ("flashinfer", "FlashInfer", BASE), ("s3", NAME["s3"], C["s3"]),
+              ("softmax+flashinfer", "Softmax+FlashInfer", BASE_DARK), ("s4", NAME["s4"], C["s4"])]
+    rd = [float(d[(s, 64)]["dram_read_mib"]) for s, _, _ in names2]
+    wr = [float(d[(s, 64)]["dram_write_mib"]) for s, _, _ in names2]
+    tot = np.array(rd) + np.array(wr)
+    xs = [0, 1, 2, 3.4, 4.4]
+    bars = b.bar(xs, tot, color=[c for *_, c in names2], width=0.65)
+    bar_labels(b, bars, lambda h: f"{h:,.0f}")
+    b.set_yscale("log")
+    b.set_ylim(30, 12000)
+    b.set_xticks(xs, [n for _, n, _ in names2], fontsize=8, rotation=20, ha="right")
+    b.set_ylabel("DRAM read + write (MiB, log)")
+    b.set_title("B=64: DRAM traffic per verification")
+    b.text(1, 6500, "probability input", ha="center", fontsize=8, color=TEXT2)
+    b.text(3.9, 6500, "logits input", ha="center", fontsize=8, color=TEXT2)
+    save(fig, "f3_ncu", y=-0.1, note="Nsight Compute on RTX 3090 (base clocks, cache flushed), K=8, V=151936, synthetic inputs. "
+         "Source: results/framework_gaps/b19/x2_ncu_summary.csv")
+
+
+# ----------------------------------------------------------------------------- F4 step 시간 분해 (HF 구조 loop)
+def f4_step_breakdown():
+    rs = [r for r in rows(R / "decode_e2e/e2e_v1_summary.csv")
+          if r["pair"] == "0.5b-1.5b" and r["attn"] == "sdpa" and r["K"] == "8" and r["strategy"] == "softmax+flashinfer"]
+    parts = [("kernel_draft_ms", "draft (8 forwards)", "#7f9cc4"), ("kernel_target_ms", "target", "#c4a37f"),
+             ("kernel_verify_ms", "verification", C["s4"]), ("wait", "GPU idle (CPU launch)", "#d9d9d9")]
+    fig, ax = plt.subplots(figsize=(7.6, 2.6))
+    ys = []
+    for j, B in enumerate([1, 64]):
+        r = next(r for r in rs if int(r["B"]) == B)
+        vals = {k: float(r[k]) for k, *_ in parts if k != "wait"}
+        vals["wait"] = float(r["step_ms"]) - float(r["kernel_step_ms"])
+        left = 0
+        for k, lab, c in parts:
+            ax.barh(j, vals[k], left=left, color=c, height=0.55, label=lab if j == 0 else None, edgecolor=SURF, linewidth=1.5)
+            if vals[k] > 12 or k == "kernel_verify_ms":
+                ax.annotate(f"{vals[k]:.1f}" if k != "kernel_verify_ms" else f"verify {vals[k]:.2f} ms",
+                            (left + vals[k] / 2 if k != "kernel_verify_ms" else left + vals[k], j),
+                            xytext=(0, 0 if k != "kernel_verify_ms" else 30), textcoords="offset points",
+                            ha="center", va="center", fontsize=8, color=TEXT)
+            left += vals[k]
+        ax.annotate(f"{left:.0f} ms", (left, j), xytext=(4, 0), textcoords="offset points", va="center", fontsize=8.5, color=TEXT)
+        ys.append(f"B={B}")
+    ax.set_yticks([0, 1], ys)
+    ax.invert_yaxis()
+    ax.set_xlabel("one decoding step (ms)")
+    ax.set_title("HF-style loop: verification is a sliver, the GPU mostly waits", pad=30)
+    ax.legend(ncol=4, loc="lower left", bbox_to_anchor=(0, 1.0), fontsize=8.5)
+    ax.grid(axis="y", visible=False)
+    save(fig, "f4_step_breakdown", y=-0.08, note="Qwen2.5 0.5B -> 1.5B, K=8, sdpa, Softmax + FlashInfer. Segment times = GPU kernel time per phase (profiler); "
+         "idle = wall - kernel sum. Source: results/decode_e2e/e2e_v1_summary.csv")
+
+
+# ----------------------------------------------------------------------------- F5 K sweep
+def f5_k_sweep():
+    rs = [r for r in rows(R / "decode_graph/graph_k_v1_summary.csv") if r["pair"] == "0.5b-1.5b" and r["strategy"] == "s4"]
+    fig, axs = plt.subplots(1, 2, figsize=(9.2, 3.5), gridspec_kw={"wspace": 0.3})
+    Ks = [2, 3, 4, 6, 8]
+    for ax, B in zip(axs, [1, 64]):
+        for m, lab, c in (("dynamic", "HF-style loop", BASE), ("graph", "whole-step CUDA Graph", C["s4"])):
+            y = [float(next(r for r in rs if r["mode"] == m and int(r["B"]) == B and int(r["K"]) == K)["tps_eq"]) for K in Ks]
+            ax.plot(Ks, y, color=c, lw=2, marker="o", ms=6, label=lab)
+            k = int(np.argmax(y))
+            ax.annotate(f"best K={Ks[k]}: {y[k]:,.0f}", (Ks[k], y[k]), xytext=(6, 6), textcoords="offset points",
+                        fontsize=8.5, color=TEXT)
+        ax.set_xticks(Ks)
+        ax.set_xlabel("draft length K")
+        ax.set_ylabel("tokens / s")
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.12)
+        ax.set_title(f"B={B}")
+    axs[0].legend(loc="center left", bbox_to_anchor=(0.02, 0.45))
+    fig.suptitle("Fewer drafts win: ~60% of K=8 drafts are rejected", x=0.06, ha="left", fontsize=11, weight="bold", y=1.03)
+    save(fig, "f5_k_sweep", "Qwen2.5 0.5B -> 1.5B, S4 verification, tokens/s with acceptance length pooled across strategies. "
+         "Source: results/decode_graph/graph_k_v1_summary.csv")
+
+
+# ----------------------------------------------------------------------------- F6 누적 ladder
+def f6_ladder():
+    d = {(int(r["B"]), r["label"]): r for r in rows(R / "decode_graph/ladder_v1_summary.csv")}
+    steps = [("L0", "HF-style loop\nK=8, Softmax+FI"), ("L1", "+ S4"), ("L2", "+ step\nCUDA Graph"), ("L3", "+ best K\n(K=2)")]
+    fig, axs = plt.subplots(1, 2, figsize=(9.6, 3.6), gridspec_kw={"wspace": 0.28})
+    for ax, B in zip(axs, [1, 64]):
+        y = [float(d[(B, s)]["x_tps_vs_L0"]) for s, _ in steps]
+        lo = [float(d[(B, s)]["x_tps_ci_low"]) if s != "L0" else 1 for s, _ in steps]
+        hi = [float(d[(B, s)]["x_tps_ci_high"]) if s != "L0" else 1 for s, _ in steps]
+        cols = [BASE] + [C["s4"]] * 3
+        bars = ax.bar(range(4), y, color=cols, width=0.6,
+                      yerr=[np.array(y) - np.array(lo), np.array(hi) - np.array(y)], ecolor=TEXT2, capsize=3, error_kw={"lw": 1})
+        for i, br in enumerate(bars):
+            tps = float(d[(B, steps[i][0])]["tokens_per_s"])
+            ax.annotate(f"{y[i]:.2f}x\n{tps:,.0f} tok/s", (br.get_x() + br.get_width() / 2, hi[i]), xytext=(0, 3),
+                        textcoords="offset points", ha="center", fontsize=8, color=TEXT)
+        ax.set_xticks(range(4), [l for _, l in steps], fontsize=8.5)
+        ax.set_ylabel("throughput vs L0")
+        ax.set_ylim(0, max(hi) * 1.3)
+        ax.set_title(f"B={B}")
+    fig.suptitle("Cumulative gains: the loop matters more than the kernel", x=0.06, ha="left", fontsize=11, weight="bold", y=1.03)
+    save(fig, "f6_ladder", "Qwen2.5 0.5B -> 1.5B, 10 sessions, same-session ratio vs L0, bootstrap 95% CI. "
+         "Source: results/decode_graph/ladder_v1_summary.csv")
+
+
+# ----------------------------------------------------------------------------- F7 전체 decoding 시간
+def f7_e2e():
+    d = {(int(r["B"]), r["label"]): r for r in rows(glob.glob(str(R / "framework_gaps/*/x5_e2e_summary.csv"))[0])}
+    fig, axs = plt.subplots(1, 2, figsize=(9.6, 3.6), gridspec_kw={"wspace": 0.3, "width_ratios": [4, 3]})
+    sets = {1: [("HF", "HF assisted\ngenerate (K=8)", BASE), ("dyn-K8-FI", "our HF-style\nloop (K=8)", BASE),
+                ("graph-K8-S4", "graph + S4\n(K=8)", C["s4"]), ("graph-K2-S4", "graph + S4\n(K=2)", C["s4"])],
+            64: [("dyn-K8-FI", "our HF-style\nloop (K=8)", BASE), ("graph-K8-S4", "graph + S4\n(K=8)", C["s4"]),
+                 ("graph-K2-S4", "graph + S4\n(K=2)", C["s4"])]}
+    for ax, B in zip(axs, [1, 64]):
+        items = sets[B]
+        y = [float(d[(B, k)]["wall_s"]) for k, _, _ in items]
+        xs = [float(d[(B, k)]["x_vs_base"]) for k, _, _ in items]  # 같은 세션 기준 대비 배율의 median
+        bars = ax.bar(range(len(items)), y, color=[c for *_, c in items], width=0.6)
+        for i, br in enumerate(bars):
+            ax.annotate(f"{y[i]:.2f} s\n{xs[i]:.2f}x", (br.get_x() + br.get_width() / 2, y[i]), xytext=(0, 3),
+                        textcoords="offset points", ha="center", fontsize=8, color=TEXT)
+        ax.set_xticks(range(len(items)), [l for _, l, _ in items], fontsize=8)
+        ax.set_ylabel("time for 128 new tokens (s)")
+        ax.set_ylim(0, max(y) * 1.28)
+        ax.set_title(f"B={B}" + ("  (HF supports batch 1 only)" if B == 64 else ""))
+    fig.suptitle("End-to-end decoding time per request (prefill included)", x=0.06, ha="left", fontsize=11, weight="bold", y=1.03)
+    save(fig, "f7_e2e_time", "Qwen2.5 0.5B -> 1.5B, T=1, 5 sessions, median. Graph capture excluded (one-time setup). "
+         "Source: results/framework_gaps/b14/x5_e2e_summary.csv")
+
+
+# ----------------------------------------------------------------------------- F8 메모리
+def f8_memory():
+    rs = [r for r in rows(R / "framework_gaps/b19/x3_verify_memory.csv") if r["kind"] == "dense" and r["K"] == "8"]
+    Bs = sorted({int(r["B"]) for r in rs})
+    fig, ax = plt.subplots(figsize=(6.4, 3.6))
+    for s, lab, c, ls in (("softmax+vllm", "Softmax + vLLM", BASE_DARK, "-"), ("softmax+flashinfer", "Softmax + FlashInfer", BASE, "-"),
+                          ("s4", NAME["s4"], C["s4"], "-")):
+        y = [float(next(r for r in rs if r["strategy"] == s and int(r["B"]) == B)["extra_peak_mib"]) / 1024 for B in Bs]
+        ax.plot(Bs, y, color=c, lw=2, marker="o", ms=6, ls=ls, label=lab)
+        ax.annotate(f"{lab}  {y[-1]:.2f} GiB", (Bs[-1], y[-1]), xytext=(6, 0), textcoords="offset points", va="center",
+                    fontsize=8.5, color=TEXT)
+    th = [float(next(r for r in rs if r["strategy"] == "softmax+flashinfer" and int(r["B"]) == B)["fp32_prob_tensors_mib_theory"]) / 1024 for B in Bs]
+    ax.plot(Bs, th, color=TEXT2, lw=1, ls="--", label="FP32 q,p tensors (theory)")
+    ax.set_xscale("log", base=2)
+    ax.set_xticks(Bs, [str(b) for b in Bs])
+    ax.set_xlim(0.8, Bs[-1] * 4)
+    ax.set_xlabel("batch size B")
+    ax.set_ylabel("extra GPU memory per verification (GiB)")
+    ax.set_title("S4 needs no probability tensors")
+    ax.legend(loc="upper left")
+    save(fig, "f8_memory", "RTX 3090, K=8, V=151936. Peak memory during one verification call minus inputs. "
+         "Source: results/framework_gaps/b19/x3_verify_memory.csv")
+
+
+if __name__ == "__main__":
+    OUT.mkdir(parents=True, exist_ok=True)
+    for f in (f1_kernel_speedup, f2_verify_breakdown, f3_ncu, f4_step_breakdown, f5_k_sweep, f6_ladder, f7_e2e, f8_memory):
+        f()
