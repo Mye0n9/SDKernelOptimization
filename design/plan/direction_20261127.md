@@ -60,7 +60,7 @@
 
 | # | 변경 | speculative decoding 전용인 이유 | 상태 (11/27) | 파일 |
 |---|---|---|---|---|
-| ③ | **step 전체 CUDA Graph** (StaticCache + 직접 만든 4D mask + GPU 안 상태 갱신 + graph-safe 난수) | K가 정해지면 step 구조가 매번 같다. 수락 길이에 따른 갱신을 GPU 안에서 처리 | **구현·정확성 확인 완료**, 전체 측정 job 919131 대기(11/28 08:39 시작 예상) | `bench/decode_graph.py` |
+| ③ | **step 전체 CUDA Graph** (StaticCache + 직접 만든 4D mask + GPU 안 상태 갱신 + graph-safe 난수) | K가 정해지면 step 구조가 매번 같다. 수락 길이에 따른 갱신을 GPU 안에서 처리 | **완료(11/27)**: dynamic 대비 1.5B B=1 4.9배·B=64 1.8배, 7B B=1 3.6배·B=16 1.9배·B=64 1.23–1.32배 (PROGRESS §5.9) | `bench/decode_graph.py` |
 | ① | **K 조정**: 고정 K 선택(데이터 있음) → batch 단위 조기 종료(draft 확신이 낮으면 멈춤) | 버려지는 후보 61%(K=8) | 데이터만 있음(K=4가 1.2–1.4배) | (예정) `bench/decode_graph.py` 옵션 |
 | ② | **거부된 cache 칸 되돌리기(rollback)**: 요청별 쓰기 위치 + 요청별 길이를 받는 attention(FlashInfer batch decode/append, 이미 설치됨) | 거부된 칸 55%가 cache에 남고 attention이 매번 읽음 | 미착수 | (예정) |
 | ④ | **전부 수락 시 draft cache 구멍 처리**: 2토큰 첫 forward 제거 또는 GQA 지원 attention | bonus 토큰 때문에 draft가 d_K를 처리하지 못한 상태가 됨 → 2토큰 forward → KV head 복사 | 미착수(②와 함께) | (예정) |
@@ -101,7 +101,7 @@
 
 | # | 무엇을 비교 | tag (예정) | 성공 기준 | 함께 확인할 것 |
 |---|---|---|---|---|
-| ③ | dynamic / static / graph × 검증 전략 3개(Softmax + FlashInfer, Softmax + S3, S4) | `graph_v1_` (job 919131) | graph가 dynamic 대비 B=1 ≥ 4배, B=64 ≥ 1.8배 (smoke: 4.8배, 1.9배). graph에서 S4 효과가 dynamic보다 커짐(smoke B=64: 2.9% vs 1.9%) | 7B에서 OOM 여부, static이 dynamic보다 느려지는 조건(attention이 최대 길이를 읽는 비용) |
+| ③ | dynamic / static / graph × 검증 전략 3개(Softmax + FlashInfer, Softmax + S3, S4) | `graph_v1_` (job 919131, **결과: 1.5B K=8 기준 충족 4.9배 / 1.8배, graph에서 S4 효과 1.019 → 1.03배**) | graph가 dynamic 대비 B=1 ≥ 4배, B=64 ≥ 1.8배 (smoke: 4.8배, 1.9배). graph에서 S4 효과가 dynamic보다 커짐(smoke B=64: 2.9% vs 1.9%) | 7B에서 OOM 여부, static이 dynamic보다 느려지는 조건(attention이 최대 길이를 읽는 비용) |
 | ① 고정 K | graph 모드에서 K ∈ {2, 3, 4, 6, 8} | `graph_k_v1_` | B별 tokens/s 최고 K 결정. dynamic에서 본 "K=4 > K=8"이 graph에서도 유지되는지 | K별 수락 길이, 검증 비중 |
 | ① 조기 종료 | 고정 K vs 임계값 τ ∈ {0.3, 0.5, 0.7}로 batch 전체 조기 종료 | `graph_es_v1_` | 최고 고정 K보다 tokens/s 높음 + §4.0 분포 검사 통과 | graph에서는 조기 종료가 분기(동적 제어)라 graph 여러 개(K별) 중 고르는 방식 필요 |
 | ② + ④ | graph(StaticCache, mask) vs graph(rollback + 요청별 길이 attention) | `graph_rb_v1_` | attention + cache 관련 GPU 시간 ≥ 30% 감소, `repeat_kv` 복사 사라짐(profile), step 시간 감소 | 먼저 `repeat_kv` 추정을 profile로 확인(복사 kernel이 2토큰 이상 forward에서만 나오는지) |

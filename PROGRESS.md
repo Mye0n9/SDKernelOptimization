@@ -15,13 +15,13 @@
 | decoding 전체 (e2e) | `bench/decode_e2e.py` 실제 SD loop, RTX 3090 · eager/sdpa · S1–S4 모두 완료(`e2e_v1_` S3·S4, `e2e_v1_s12_` S1·S2, §5.8) · flash_attention_2는 flash-attn 미설치로 미측정 |
 | 그림 | Fig 1–6 (`figures/out/`) |
 | **방향 수정 (11/27)** | 검증 커널은 최대 약 10배인데 step 전체는 B=64에서도 수 % → 범위를 **speculative decoding loop 전체(검증 커널 + forward·loop 엔지니어링)**로 확대. 근거·변경 항목·테스트 계획: **`design/plan/direction_20261127.md`** |
-| loop 최적화 | ③ step 전체 CUDA Graph 구현·fp32 정확성 확인(`bench/decode_graph.py`), smoke에서 B=1 4.8배·B=64 1.9배. 전체 측정 `graph_v1_` job 919131 대기 · ① K 조정, ②④ cache rollback, ⑤ fused draft 샘플링 예정 |
+| loop 최적화 | ③ step 전체 CUDA Graph 완료(`bench/decode_graph.py`, §5.9): 기존 HF loop 대비 1.5B B=1 4.9배·B=64 1.8배, K=4·S4까지 누적 B=1 6.9배·B=64 2.4배 (7B B=64 1.23–1.32배) · ① K 조정, ②④ cache rollback, ⑤ fused draft 샘플링 예정 |
 | 남은 큰 일 | ③ 결과 → ① → ②④ → 발표(12/07) · 보고서(12/13). Roofline·ablation은 ② 이후 |
 | **새 클러스터 (11/20~)** | login2 · **RTX 3090(P2)만 사용**. RTX 4090(P3)은 측정하지 않기로 함(11/22, §7.4). 환경·스크립트 이전 완료 |
 
 **다음에 할 일 (순서대로)**
 순서와 테스트 기준은 `design/plan/direction_20261127.md` §3–4가 기준이다.
-1. ③ step CUDA Graph 결과 정리: job 919131 끝나면 `python -m bench.decode_graph report --tag graph_v1_` → §5.9
+1. 연구 설계(`design/plan/research_design.md`)의 남은 실험 E5–E8 순서대로
 2. ① 고정 K 비교(graph 모드, K 2/3/4/6/8) → 조기 종료
 3. ②④ cache rollback + 요청별 길이 attention(FlashInfer). 착수 전 `repeat_kv` 추정을 profile로 확인
 4. 발표 구성안에 loop 최적화 절 추가, 그림 F1·F2
@@ -200,11 +200,38 @@ HF Qwen2.5 실제 SD loop(draft K회 + target 1회 + 검증 + cache 갱신), bf1
 - 정리(K=8, kernel 기준 step 단축, B=1 / B=64): S1 0.05% / −0.3~−0.6%, S2 0.06% / 0.01–0.02%, Softmax+S3 0.1% / 0.02–0.05%, **S4 0.3% / 1.5–3.5%**. 기준선 검증 비중 0.3–0.4% / 1.6–3.9%.
 - 메모: `e2e_v1_`의 7B sdpa wall 시간(B=4 820–918 ms)은 b01 노드 문제였다. `e2e_v1_s12_`(b23)에서는 232–402 ms로 eager와 비슷. kernel 기준 수치는 두 측정 모두 정상.
 
+### 5.9 step 전체 CUDA Graph (③, RTX 3090, `results/decode_graph/graph_v1_summary.csv`, job 919131)
+같은 job에서 세 방식 비교: dynamic(기존 HF loop) / static(StaticCache만) / graph(step 전체 CUDA Graph). 모두 같은 Gumbel-max draft 샘플러, sdpa, 32 step × 세션 5회. fp32 loop 정확성 check 통과(worst KL 7.7e-8).
+
+graph의 step 시간 배율 (dynamic 대비, 검증 전략 3개 모두 비슷):
+
+| target | K | B=1 | B=4 | B=16 | B=64 |
+|---|---|---|---|---|---|
+| 1.5B | 8 | 4.9 | 4.1–4.3 | 2.9–3.1 | 1.8 |
+| 1.5B | 4 | 4.5–4.8 | 4.1 | 3.0 | 1.6 |
+| 7B | 8 | 3.5–3.6 | 2.9–3.0 | 1.9 | 1.32 (S4만, 나머지 OOM) |
+| 7B | 4 | 2.9–3.0 | 2.5 | 1.7 | 1.23 |
+
+- static(StaticCache만)은 dynamic과 거의 같다(0.94–1.08배): KV cache 복사는 사라지지만 attention이 최대 길이(640칸)를 다 읽는다.
+- graph에서 S4 효과(같은 방식 안 Softmax + FlashInfer 대비 step): 1.5B B=64 1.028–1.031배 (dynamic 1.019–1.020배). loop가 빨라진 만큼 검증 몫이 커짐. Softmax + S3는 모든 방식에서 1.00배 안팎.
+- graph에서도 K=4가 K=8보다 처리량이 높다(1.5B B=64 2614 vs 1961 tokens/s, B=1 138 vs 97).
+- 누적 효과 (tokens/s, 수락 길이 공통 적용):
+
+| 단계 | 1.5B B=1 | 1.5B B=64 | 7B B=1 | 7B B=16 |
+|---|---|---|---|---|
+| 기존 HF loop, K=8, Softmax + FlashInfer | 20 | 1076 | 18 | 251 |
+| + S4 | 20 | 1097 | 17 | 252 |
+| + step CUDA Graph | 97 | 1961 | 62 | 488 |
+| + K=4 | **138 (6.9배)** | **2614 (2.4배)** | **83 (4.6배)** | **675 (2.7배)** |
+
+- 7B B=64 (job 921339, b19): decoder 하나를 공유하도록 고친 뒤 재측정. K=4는 세 전략 모두 graph 1.23배(186–188 ms, dynamic 228–230 ms). K=8은 **S4만 메모리에 들어감**(graph 1.32배, 277 vs 366 ms). Softmax + FlashInfer / Softmax + S3는 FP32 확률 텐서(q·p 약 0.66 GB)와 softmax 임시 메모리 때문에 OOM. 단, 이 측정은 graph용 StaticCache를 잡은 채 dynamic도 돌리므로 실제 serving보다 메모리가 빡빡하다.
+- 7B B=64는 GPU 계산이 무거워(step 186–277 ms) launch 대기의 비중이 작아 graph 이득이 작다.
+
 ## 6. 남은 작업
 
 | 우선 | 작업 | 메모 |
 |---|---|---|
-| 1 | ③ step CUDA Graph 측정 결과 | job 919131 (`graph_v1_`). 성공 기준: dynamic 대비 B=1 ≥ 4배, B=64 ≥ 1.8배 |
+| ~~1~~ | ~~③ step CUDA Graph 측정~~ | 완료(§5.9). 1.5B K=8 기준 충족(4.9배, 1.8배). 7B B=64 1.23–1.32배 |
 | 1 | ① K 조정 | graph 모드에서 K 2–8 비교 → batch 단위 조기 종료 |
 | 2 | ②④ cache rollback, 전부 수락 구멍 | 요청별 쓰기 위치 + FlashInfer 요청별 길이 attention |
 | 3 | ⑤ fused draft 샘플링 커널 | bf16 logits에서 Gumbel-max, S4에 logits 그대로 전달 |
@@ -310,6 +337,8 @@ tag: 합성 `rtx3090_v2_`(이전 `*_v2_`와 같은 방법), 실제 logits `qwen_
 | (login2) qwen_logits·spec_workloads measure가 B=64에서 CUDA OOM (자기 프로세스가 23 GB) | 전략마다 입력 묶음 8개를 따로 복사(B=64·V=151936에서 묶음 하나 약 0.7 GB × 전략 5–8개). A6000 48 GB에서는 들어갔으나 24 GB GPU에서 넘침 | `subset_args()`로 묶음을 한 번만 만들고 전략들이 공유(커널·vLLM 이식본 모두 입력을 읽기만 함, seed·묶음 동일). 실패 job의 부분 jsonl은 `results/_failed_oom_20261120/`로 옮김 |
 | (login2) RTX 4090 job 7개가 c00에서 시작 즉시 FAILED (ExitCode 0:53, 0초, 로그 파일 없음, 11/21 19:36) | job step이 로그 파일을 만들기 전에 실패 → c00의 노드 문제로 추정(c03에서는 같은 job이 정상 시작). c00이 다른 사용자에게 할당돼 있어 확인 못 함 | 4090은 측정하지 않기로 해 재제출 안 함. 쓸 경우 `SB_EXCLUDE_P3=c00` |
 | (login2) e2e 7B 모델 로드 OOM (b30, 11/22) | b25와 같은 증상: Slurm 밖 프로세스가 GPU에 13 GB. 측정 job은 경고만 하고 계속 진행 | b30 제외(`SB_EXCLUDE_P2=b24,b25,b30`), `e2e_pipeline.sh`에 `GPU_GUARD`(2 GiB 넘게 쓰여 있으면 중단) |
+| (login2) b12 GPU 13.5 GB 점유, b07 `No devices were found` (11/27) | b25·b30·b24와 같은 노드 문제 | `SB_EXCLUDE_P2=b07,b12,b24,b25,b30` |
+| (login2) `decode_graph` 7B·B=64 OOM (11/27) | static·graph 방식이 StaticCache를 각각 할당(7B B=64 target cache 약 2.4 GB × 2) | 두 방식이 decoder 하나를 공유(`run(use_graph)`) |
 | (login2) 256토큰 이상 ShareGPT 프롬프트 부족으로 e2e 실패 | 2000개 중 293개만 조건 만족(320개 필요) | `decode_e2e.load_prompts`가 20000개까지 살펴봄 |
 | (login2) `--mem` 없는 job이 오래 대기할 수 있음 | `DefMemPerNode=UNLIMITED` + `CR_CORE_MEMORY` | 모든 sbatch에 `--mem` |
 
