@@ -1,7 +1,7 @@
 # 진행 기록 (PROGRESS)
 
 > 이 파일은 진행 상황, 결과, 결정 사항, 환경 이전 방법을 한곳에 모은다. 새 서버나 새 작업 세션에서 이어 갈 때 이 파일부터 읽는다.
-> **최종 갱신:** 2026-11-27 · 기준 commit `69e0d6d` 이후 · 저장소 https://github.com/Mye0n9/SDKernelOptimization (`master`)
+> **최종 갱신:** 2026-11-30 · 기준 commit `69e0d6d` 이후 · 저장소 https://github.com/Mye0n9/SDKernelOptimization (`master`)
 
 ## 0. 한눈에 보기
 
@@ -21,8 +21,8 @@
 
 **다음에 할 일 (순서대로)**
 순서와 테스트 기준은 `design/plan/direction_20261127.md` §3–4가 기준이다.
-1. 연구 설계(`design/plan/research_design.md`)의 남은 실험 E5–E8 순서대로
-2. ① 고정 K 비교(graph 모드, K 2/3/4/6/8) → 조기 종료
+1. 11/30 J1·J2·J3·X1–X3·X5 완료(§5.10). 남은 일: X4(vLLM·FlashInfer 최신 버전 확인), 발표 그림·슬라이드, 보고서
+2. (이전 계획) ① 고정 K 비교(graph 모드, K 2/3/4/6/8) → 조기 종료
 3. ②④ cache rollback + 요청별 길이 attention(FlashInfer). 착수 전 `repeat_kv` 추정을 profile로 확인
 4. 발표 구성안에 loop 최적화 절 추가, 그림 F1·F2
 5. (시간이 되면) ⑤ fused draft 샘플링 커널, Roofline, ablation, 불일치 1–3건(§5.5) 원인
@@ -226,6 +226,49 @@ graph의 step 시간 배율 (dynamic 대비, 검증 전략 3개 모두 비슷):
 
 - 7B B=64 (job 921339, b19): decoder 하나를 공유하도록 고친 뒤 재측정. K=4는 세 전략 모두 graph 1.23배(186–188 ms, dynamic 228–230 ms). K=8은 **S4만 메모리에 들어감**(graph 1.32배, 277 vs 366 ms). Softmax + FlashInfer / Softmax + S3는 FP32 확률 텐서(q·p 약 0.66 GB)와 softmax 임시 메모리 때문에 OOM. 단, 이 측정은 graph용 StaticCache를 잡은 채 dynamic도 돌리므로 실제 serving보다 메모리가 빡빡하다.
 - 7B B=64는 GPU 계산이 무거워(step 186–277 ms) launch 대기의 비중이 작아 graph 이득이 작다.
+
+### 5.10 11/30 측정: K 선택, n-gram loop, 최종 누적 표, 기존 프레임워크 한계 (RTX 3090, 0.5B→1.5B)
+모든 loop 측정 전에 fp32 정확성 check 통과(model·n-gram 모두 worst KL < 1e-7, static과 graph 토큰열 일치).
+
+**J1 K 선택** (`results/decode_graph/graph_k_v1_summary.csv`): graph + S4 최적 K는 1.5B에서 **모든 B에서 K=2**(B=1 148, B=64 2775 tokens/s; K=3도 비슷), 7B는 B=1 K=4·B=16 K=2. 수락률 모델(α≈0.77)의 K=2 예측 수락 1.36개, 실측 1.31–1.40개. 최적 K는 B가 커져도 커지지 않음.
+
+**J2 n-gram draft loop** (`graph_ng_v1_summary.csv`): S4 one-hot vs FlashInfer one-hot step 배율 B=64 K=4 1.021, K=8 1.035, B=16 K=8 1.042. ShareGPT에서 n-gram 수락은 0.01–0.15개로 낮음.
+
+**J3 최종 누적 표** (`ladder_v1_summary.csv`, 세션 10회, 같은 세션 L0 대비, bootstrap 95% CI):
+
+| 단계 | B=1 tokens/s | B=1 배율 | B=64 tokens/s | B=64 배율 |
+|---|---|---|---|---|
+| L0 dynamic, K=8, Softmax + FlashInfer | 17.7 | 1.00 | 1042 | 1.00 |
+| L1 + S4 | 20.7 | 0.99 [0.85, 1.47] | 1075 | 1.02 [0.98, 1.06] |
+| L2 + step CUDA Graph (K=8) | 92.3 | 5.34 [3.97, 6.03] | 1904 | 1.80 [1.76, 1.86] |
+| L3 + 최적 K (K=2) | **146.4** | **8.01 [6.07, 9.45]** | **2776** | **2.67 [2.58, 2.73]** |
+| n-gram draft, graph, K=4, S4 | 121.8 | 6.86 | 1464 | 1.43 |
+
+- 같은 단계 안 S4 / Softmax + FlashInfer step 배율: B=64 L2 1.030 [1.030, 1.031], L3 1.022, n-gram K=8 1.035 [1.033, 1.036]. B=1은 1.003–1.008.
+- B=1 tokens/s 배율은 요청 하나라 수락 길이 흔들림이 커서 CI가 넓다(step 시간 배율은 L3 12.1배).
+
+**X1 HF 공식 assisted generation** (`results/framework_gaps/b19/x1_*`, B=1, K=8): HF 33.3 tokens/s, 우리 dynamic 22.0, **우리 graph + S4 88.6 (2.66배)**. B=2는 `ValueError: assisted generate is only supported for batch_size = 1`. 생성 토큰당 kernel launch HF 1459 / dynamic 2739 / graph 0.8, `.item()` 동기화 HF 6.6 / dynamic 1.9 / graph 0, stream sync HF 9.3 / graph 0.
+- **주의**: 이전에 "HF loop 대비"라고 한 배율(§5.9의 4.9배 등)은 우리가 HF 모델로 짠 dynamic loop 대비다. 이 loop는 HF 공식보다 B=1에서 약 1.5배 느리다. HF 공식 대비로는 graph K=8 2.66배, 최적 K 4.4배(tokens/s).
+
+**X2 ncu** (`x2_ncu_summary.csv`, K=8, V=151936, base clock): FlashInfer B=1 grid 1, SM 활성 1.2%, 96 µs ↔ S3 grid 128, SM 활성 49.9%, 10.5 µs. B=64 DRAM 읽기 vLLM 884 MiB / FlashInfer 110 MiB / S3 76 MiB. Softmax + FlashInfer B=64 읽기 2315 MiB + 쓰기 1259 MiB, 4574 µs ↔ S4 읽기 369 MiB + 쓰기 2 MiB, 515 µs.
+
+**X3 검증 단계 추가 메모리** (`x3_verify_memory.csv`): B=64·K=8에서 Softmax + FlashInfer 965 MiB, Softmax + vLLM 1039 MiB, **S4 0 MiB**(B=256에서도 0.1 MiB). softmax 방식은 FP32 확률 텐서 이론값의 약 1.5배(FP32 변환 복사본). one-hot FlashInfer도 dense와 같음.
+
+**X5 전체 decoding 시간** (`results/framework_gaps/b14/x5_e2e_summary.csv`, 요청당 새 토큰 128개, prompt 처리 포함, graph capture 제외, 세션 5회):
+
+| B | 구현 | 전체 시간 | 배율 |
+|---|---|---|---|
+| 1 | HF 공식 (K=8) | 3.84 s | 1.00 |
+| 1 | 우리 dynamic (K=8, FlashInfer) | 6.05 s | 0.77 |
+| 1 | 우리 graph K=8 S4 | 1.71 s | 2.25 |
+| 1 | **우리 graph K=2 S4** | **1.00 s** | **3.76** |
+| 1 | 우리 n-gram graph K=4 S4 | 1.28 s | 3.08 |
+| 64 | 우리 dynamic (K=8, FlashInfer) | 14.46 s | 1.00 (HF 공식은 B>1 불가) |
+| 64 | 우리 graph K=8 S4 | 10.94 s | 1.32 |
+| 64 | **우리 graph K=2 S4** | **7.66 s** | **1.96** |
+
+- B=64 전체 시간 배율(1.96)이 step 배율(2.67)보다 작은 이유: prompt 처리 약 1.2 s(graph 아님, 전체의 16%), batch 안 가장 느린 요청이 128개를 채울 때까지 기다림.
+- 전체 시간에서 S4 vs FlashInfer: B=64 K=2 7.66 vs 7.73 s(0.9%), B=1은 차이 없음.
 
 ## 6. 남은 작업
 
