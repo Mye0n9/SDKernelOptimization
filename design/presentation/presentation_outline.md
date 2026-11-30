@@ -23,6 +23,35 @@
 
 ---
 
+## 0.5 발표의 뼈대: 기존 프레임워크가 못하는 점 → 우리가 고친 점 → 테스트 (11/30 추가)
+
+발표 전체를 아래 표 한 장으로 묶는다. 1부(S3)에서 왼쪽 두 열(한계와 근거)을 보여 주고, 2–4부의 각 결과 슬라이드가 한 행씩 답한다. 마지막 결론 슬라이드에서 이 표를 결과 열까지 채워 다시 보여 준다.
+
+**근거의 종류를 구분해서 말한다**: (코드) = 해당 버전의 소스에서 확인, (측정) = 우리가 같은 조건에서 잰 값. 엔진 전체(vLLM·SGLang의 forward, scheduler)는 재지 않았으므로 엔진이 느리다고 말하지 않는다. 비교는 **검증 단계 커널**과 **HF transformers 기반 loop**에 한정한다.
+
+| # | 대상 | 못하는 점 | 근거 | 우리가 고친 점 | 테스트 | 결과 |
+|---|---|---|---|---|---|---|
+| G1 | **vLLM** rejection sampler (v1, `5689c27`) | 수락 여부를 알기 전에 모든 (요청, 위치)의 보정 토큰을 미리 뽑는다(eager). 필요한 양의 약 K배를 읽고, 난수 노이즈 [B,V]도 2번 만든다. 호출 하나에 kernel 9–10개 | (코드) `rejection_sampler.py:544`, `:1071`, P1 trace. (측정) B=64 K=8 V=151936: 1292 µs, eager host 220 µs | 수락 판정을 먼저 하고 거부된 행 하나만 처리(Lazy, S2), 그 행을 여러 block으로 나눔(Split-Lazy, S3). kernel 1개 | E2·E3 커널 비교, FP64 reference 대조 | S3 102 µs → vLLM 대비 12.6배 (B=64). ncu(X2): vLLM DRAM 읽기 884 MiB vs FlashInfer 110 MiB vs S3 76 MiB |
+| G2 | **FlashInfer** `chain_speculative_sampling` (0.7.2.post1) | (a) 요청 하나에 block 하나(grid=[B]) → B=1이면 SM 82개 중 1개만 일함. (b) 확률 입력만 받아 softmax를 밖에서 해야 함 | (코드) `sampling.cuh` ChainSpeculativeSampling. (측정) B=1: 읽는 양 2 MiB 이하인데 66 µs | (a) Split-Lazy: G = SM 수 기준 자동 분할. (b) Logits-Fused(S4): logits에서 바로 online softmax, FP32 확률 텐서 없음 | E2·E3, B=1–64 | (a) ncu(X2): FlashInfer B=1 grid 1·SM 활성 1.2%·96 µs ↔ S3 grid 128·SM 활성 49.9%·10.5 µs. (b) 아래 G3 |
+| G3 | **softmax + 기존 sampler** (vLLM·FlashInfer 공통 사용 방식) | 검증 시간의 대부분이 sampling이 아니라 확률 텐서 생성. FP32 q·p 텐서가 메모리도 차지 | (측정) softmax가 검증 시간의 64%(B=1) → 96%(B=64). 7B·B=64·K=8에서 softmax 기반 두 전략은 OOM, S4만 실행 | S4 Logits-Fused | E1 분해, E3, E5(메모리 관찰) | 실제 workload geomean B=1 4.4배, B=64 9.7배. ncu(X2): DRAM 읽기 2315 → 369 MiB, 쓰기 1259 → 2 MiB. 메모리(X3): B=64·K=8 검증 단계 추가 965 MiB → 0 MiB |
+| G4 | **FlashInfer**의 n-gram(결정적) draft 처리 | draft 확률 텐서가 필요해, q가 one-hot이어도 [B,K,V] 텐서를 만들어 넘겨야 함 | (코드) API가 `draft_probs` 필수. (측정) n-gram workload에서 dense 경로 S3도 B=64 1.07배뿐 | one-hot 전용 경로: draft 행을 읽지 않음(S1–S4 모두) | E3 n-gram workload 3개, J2 | 커널: S3 one-hot B=64 7.7–8.0배, S4 one-hot 10.5–10.8배. step(J2·J3): S4 one-hot 3.5% 단축(B=64 K=8). 메모리: one-hot FlashInfer도 965 MiB, S4 one-hot 0 MiB |
+| G5 | **HF transformers** assisted generation (5.23.0, 연구에서 가장 많이 쓰는 기준) | (a) batch 1만 지원. (b) 매 step 수락 개수를 CPU로 읽는 분기(`if n_matches < gamma`)가 있어 GPU–CPU 동기화. (c) q·p 전체 softmax. (d) eager 실행이라 kernel 수천 개를 CPU가 하나씩 launch | (코드) `generation/utils.py:4030` "assisted generate is only supported for batch_size = 1", `_speculative_sampling`. (측정) 같은 구조의 HF loop: B=1 wall 약 235 ms 중 GPU 45 ms, step당 kernel 약 11,000개 | 직접 만든 loop: (a) 요청마다 수락 길이가 달라도 되는 batch 처리(거부 칸 mask). (b) 수락 길이·다음 입력·mask를 GPU 안에서 갱신(동기화 0). (c) S4. (d) step 전체를 CUDA Graph 하나로 | E4, E5, J1. fp32에서 cache 없는 전체 forward와 logits 일치 | X1: B=2 → `ValueError`(batch 1만). 토큰당 kernel launch 1459 → 0.8, `.item()` 동기화 6.6 → 0. tokens/s HF 33.3 → graph K=8 88.6(2.66배). 전체 시간 128토큰(X5): HF 3.84 s → graph K=2 1.00 s(3.76배). B=64 지원(우리 dynamic 대비 전체 시간 1.96배) |
+| G6 | **HF transformers** 기본 cache·attention | `DynamicCache`가 토큰을 붙일 때마다 cache 전체를 복사. mask가 있는 2토큰 이상 forward에서 KV head를 복사(GQA) | (측정) profile: cat 9.8 ms, KV head 복사 추정 10.2 ms (B=64) | StaticCache(고정 크기, GPU 텐서 쓰기 위치) | E5 static vs dynamic | 복사는 사라짐. 대신 attention이 최대 길이를 읽어 static만으로는 0.94–1.08배 → 향후 과제(rollback) |
+| G7 | 고정 K 설정 (vLLM·HF 모두 사용자가 K 지정) | K=8이면 draft 후보의 약 61%가 버려짐 | (측정) 평균 수락 2.8–2.9개 | 수락률 모델로 최적 K 예측·선택 | J1 | J1: 최적 K=2 (1.5B, 모든 B). K=8 대비 graph tokens/s B=1 1.53배, B=64 1.44배. 수락률 모델 예측(1.36개)과 실측(1.31–1.40개) 일치 |
+
+발표 흐름에서 쓰는 방법:
+- **1부 S3 "기존 구현의 빈틈"**: 표의 왼쪽 네 열(대상, 못하는 점, 근거)만 G1–G5로 보여 준다. 메시지: "커널은 확률 텐서와 놀고 있는 SM 때문에, loop는 CPU 때문에 느리다."
+- **2부 해법**: G1–G4 → S1–S4 설계, G5–G7 → loop 설계(batch mask, GPU 안 갱신, step graph, K).
+- **3부 결과**: 슬라이드마다 제목에 해당 G 번호를 붙인다(예: S8 "G1·G2·G3: 커널 비교").
+- **4부 S12**: G5·G7(loop) 결과와 J3 누적 표.
+- **결론**: 표 전체를 결과 열까지 채워 다시 보여 준다.
+
+숫자 주의: "HF 대비"는 반드시 **HF 공식 assisted generation 대비**(X1·X5)로 말한다. 우리 dynamic loop는 HF 공식보다 B=1에서 약 1.5배 느려, 그 대비 배율(예: 4.9배)을 쓰면 과장이 된다.
+
+말하지 않을 것: "vLLM보다 decoding이 빠르다"(엔진 전체는 안 잼), "CUDA Graph·StaticCache를 새로 제안했다"(이미 있는 기법). 말할 것: "검증 단계는 기존 커널보다 빠르고, HF 기반 연구 loop의 구조적 한계를 speculative decoding에 맞게 고쳐 처리량을 수 배 올렸다."
+
+---
+
 ## 1. 슬라이드 구성
 
 ### 1부. 문제 (3장)
