@@ -140,6 +140,19 @@ class StaticDecoder:
             self.r_dl0 = torch.zeros(B, V, dtype=torch.float32, device=dev) if draft is not None else None
         self.graph = None   # 기본 graph (capture()가 key 없이 잡은 것)
         self.graphs = {}    # key → graph (같은 decoder·cache로 검증 전략만 다른 graph 여러 개, J3)
+        self.prof = False   # True면 단계마다 profiler 구간(phase:*)을 연다. graph 없이 실행할 때만 쓴다(파트별 GPU 시간)
+        self._rf = None
+
+    def _ph(self, name):
+        """profile 중이면 이전 단계 구간을 닫고 name 구간을 연다(None이면 닫기만)."""
+        if not self.prof:
+            return
+        if self._rf is not None:
+            self._rf.__exit__(None, None, None)
+            self._rf = None
+        if name is not None:
+            self._rf = torch.profiler.record_function(f"phase:{name}")
+            self._rf.__enter__()
 
     # -- mask: 칸 j가 유효하고 j ≤ 질의 칸이면 볼 수 있다
     def _mask(self, valid, q0, q: int):
@@ -190,6 +203,7 @@ class StaticDecoder:
     def step(self):
         B, K, V = self.B, self.K, self.V
         s0 = self.slot.clone()
+        self._ph("draft")
         # ---- draft: 첫 forward [pend, cur] 2토큰, 이후 1토큰씩 K−1회
         self._set(self.vd, s0, torch.stack([self.pend_ok, torch.ones_like(self.pend_ok)], 1))
         inp = torch.stack([self.pend, self.cur], 1)
@@ -206,6 +220,7 @@ class StaticDecoder:
                 self.vd.scatter_(1, q0.expand(B)[:, None], True)
                 inp, pos = tok[:, None], (self.P + k + 1)[:, None]
         # ---- target: [cur, d1..dK]
+        self._ph("target")
         self._set(self.vt, s0, torch.ones(B, K + 1, dtype=torch.bool, device=self.vt.device))
         t_inp = torch.cat([self.cur[:, None], self.cand], 1)
         t_logits = self.target(t_inp, attention_mask=self._mask(self.vt, s0, K + 1), position_ids=self.P[:, None] + self.ar[None],
@@ -213,8 +228,10 @@ class StaticDecoder:
         if t_logits.shape[-1] != V:
             t_logits = t_logits[..., :V].contiguous()
         # ---- verify
+        self._ph("verify")
         out = self.verify(self.cand, self.d_logits, t_logits)
         # ---- update (모두 in-place)
+        self._ph("update")
         n = (out >= 0).sum(-1) - 1
         y = out.gather(1, n[:, None])[:, 0].long()
         keep = self.ar[None] <= n[:, None]
@@ -233,6 +250,7 @@ class StaticDecoder:
         self.P.add_(n + 1)
         self.cur.copy_(y)
         self.slot.add_(K + 1)
+        self._ph(None)
 
     def capture(self, prompt, seed, key=None, pool=None):
         """warmup(별도 stream) 후 step 하나를 graph로 잡는다. 이후 prefill로 상태만 다시 채우면 같은 graph를 재사용.

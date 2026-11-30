@@ -285,7 +285,8 @@ def hf(K=8, new_tokens=128, sessions=5, pair="0.5b-1.5b"):
 
 # ----------------------------------------------------------------------------- X5 전체 decoding 시간
 @torch.inference_mode()
-def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ngk_tag="graph_ng_v1_"):
+def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ngk_tag="graph_ng_v1_",
+        ablation=False, out_name="x5_e2e"):
     """요청마다 prompt 처리부터 새 토큰 N개를 모두 만들 때까지의 wall 시간(전체 decoding 시간).
 
     - HF 공식 assisted generation(B=1만 가능, K=8 고정)과 우리 loop(dynamic / graph, 검증 FlashInfer·S4, 최적 K, n-gram).
@@ -364,7 +365,12 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
     for B in Bs:
         kb = G.best_k(k_tag, "s4", B, pair)
         kn = G.best_k(ngk_tag, "onehot+s4", B, pair)
-        cfgs = ([("HF", "hf", "model", 8, None)] if B == 1 else []) + [
+        if ablation:  # 2(loop) × 2(검증) × 2(K) 전체 조합 + HF 공식(B=1)
+            cfgs = ([("HF", "hf", "model", 8, None)] if B == 1 else []) + [
+                (f"{'dyn' if m == 'dynamic' else 'graph'}-K{K}-{'FI' if s == 'softmax+flashinfer' else 'S4'}", m, "model", K, s)
+                for m in ("dynamic", "graph") for K in (8, 2) for s in ("softmax+flashinfer", "s4")]
+        else:
+            cfgs = ([("HF", "hf", "model", 8, None)] if B == 1 else []) + [
             ("dyn-K8-FI", "dynamic", "model", 8, "softmax+flashinfer"),
             ("graph-K8-S4", "graph", "model", 8, "s4"),
             (f"graph-K{kb}-FI", "graph", "model", kb, "softmax+flashinfer"),
@@ -413,7 +419,7 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
         decs.clear()
         pool = None
         torch.cuda.empty_cache()
-    write_rows(out_dir() / "x5_e2e.csv", rows)
+    write_rows(out_dir() / f"{out_name}.csv", rows)
     # 요약: 같은 세션의 기준(B=1: HF, B=64: dyn-K8-FI) 대비 배율 median
     summ = []
     for B in Bs:
@@ -433,7 +439,120 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
             print(f"SUMMARY B={B:<3d} {lab:16s} wall={r['wall_s']:7.3f}s prefill={r['prefill_ms']:6.1f}ms "
                   f"tok/s={r['tokens_per_s']:8.1f} x{r['x_vs_base']:5.2f} vs {base_label} complete={r['all_complete']}",
                   flush=True)
-    write_rows(out_dir() / "x5_e2e_summary.csv", summ)
+    write_rows(out_dir() / f"{out_name}_summary.csv", summ)
+
+
+# ----------------------------------------------------------------------------- X6 ablation: 파트별 GPU 시간
+def _attribute(prof, steps):
+    """GPU annotation 구간(phase:*)에 kernel 시작 시각이 들어가면 그 단계로 귀속. 단계별 ms/step과 총합."""
+    import bisect
+    evs = prof.events()
+    spans = sorted((e.time_range.start, e.time_range.end, e.name[6:]) for e in evs
+                   if e.device_type == torch.autograd.DeviceType.CUDA and e.name.startswith("phase:"))
+    starts = [a for a, _, _ in spans]
+    out, total = {k: 0.0 for k in ("draft", "target", "verify", "update")}, 0.0
+    for e in evs:
+        if e.device_type != torch.autograd.DeviceType.CUDA or e.name.startswith("phase:"):
+            continue
+        d = (e.time_range.end - e.time_range.start) / 1e3
+        total += d
+        i = bisect.bisect_right(starts, e.time_range.start) - 1
+        if i >= 0 and e.time_range.start < spans[i][1]:
+            out[spans[i][2]] = out.get(spans[i][2], 0.0) + d
+    return {k: v / steps for k, v in out.items()}, total / steps
+
+
+@torch.inference_mode()
+def parts(pair="0.5b-1.5b", Bs=(1, 64), Ks=(8, 2), steps=16, prof_steps=4, repeats=3):
+    """조합(loop × 검증 × K)마다 step당 wall 시간과 파트별 GPU kernel 시간(draft / target / verify / update).
+
+    graph 조합은 같은 decoder를 graph 없이 profile해서 kernel 분해를 얻고(같은 kernel), wall은 graph replay로 잰다.
+    idle = wall − kernel 합 (CPU launch 대기 등 GPU가 놀았던 시간).
+    """
+    from torch.profiler import ProfilerActivity, profile
+    from transformers import AutoTokenizer
+    from bench import decode_e2e as E
+    from bench import decode_graph as G
+    dname, tname = E.PAIRS[pair]
+    tok = AutoTokenizer.from_pretrained(tname)
+    draft, target = E.load_model(dname), E.load_model(tname)
+    V = min(draft.config.vocab_size, target.config.vocab_size)
+    prompts = G.load_prompts(tok, max(Bs)).cuda()
+    rows = []
+    for B in Bs:
+        prompt = prompts[:B]
+        for K in Ks:
+            for s in ("softmax+flashinfer", "s4"):
+                v = G.Verify(s, B, K)
+                vfn = lambda c, d, t, g, v=v: v(c, d, t)  # noqa: E731
+                # ---- dynamic
+                dec = E.Decoder(draft, target, V, K)
+                dec.sampler = G.gumbel_sample
+                dec.prefill(prompt)
+                ev = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
+                for _ in range(2):
+                    dec.step(vfn, None, None, ev)
+                torch.cuda.synchronize()
+                walls, ns = [], []
+                for _ in range(repeats):  # dynamic loop는 CPU에 묶여 wall이 흔들림 → 반복의 median
+                    dec.prefill(prompt)
+                    for _ in range(2):
+                        dec.step(vfn, None, None, ev)
+                    torch.cuda.synchronize()
+                    t0 = time.perf_counter()
+                    ns += [dec.step(vfn, None, None, ev) for _ in range(steps)]
+                    torch.cuda.synchronize()
+                    walls.append((time.perf_counter() - t0) / steps * 1e3)
+                wall = float(np.median(walls))
+                acc = float(torch.stack(ns).float().mean())
+                dec.prof = True  # profile은 짧게(HF loop는 step당 kernel 약 11,000개 → 이벤트 정리가 느림)
+                with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+                    for _ in range(prof_steps):
+                        dec.step(vfn, None, None, ev)
+                    torch.cuda.synchronize()
+                dec.prof = False
+                ph, tot = _attribute(prof, prof_steps)
+                rows.append({"B": B, "loop": "dynamic", "K": K, "strategy": s, "wall_step_ms": wall, "mean_accept": acc,
+                             **{f"{k}_ms": ph.get(k, 0.0) for k in ("draft", "target", "verify", "update")},
+                             "kernel_total_ms": tot, "idle_ms": wall - tot})
+                del dec
+                # ---- graph (wall: replay, 분해: 같은 decoder를 graph 없이 profile)
+                sd = G.StaticDecoder(draft, target, V, K, B, G.max_len_for(K, 32), v, "sdpa")  # J3과 같은 cache 길이
+                sd.capture(prompt, seed=0)
+                walls, accs = [], []
+                for rep_i in range(repeats):
+                    sd.prefill(prompt, rep_i)
+                    for _ in range(2):
+                        sd.run(True)
+                    torch.cuda.synchronize()
+                    sd.acc_sum.zero_()
+                    t0 = time.perf_counter()
+                    for _ in range(steps):
+                        sd.run(True)
+                    torch.cuda.synchronize()
+                    walls.append((time.perf_counter() - t0) / steps * 1e3)
+                    accs.append(float(sd.acc_sum) / (steps * B))
+                wall, acc = float(np.median(walls)), float(np.mean(accs))
+                sd.prefill(prompt, 0)  # profile용 상태 초기화(cache 길이 안에서)
+                sd.prof = True
+                with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+                    for _ in range(prof_steps):
+                        sd.run(False)
+                    torch.cuda.synchronize()
+                sd.prof = False
+                ph, tot = _attribute(prof, prof_steps)
+                rows.append({"B": B, "loop": "graph", "K": K, "strategy": s, "wall_step_ms": wall, "mean_accept": acc,
+                             **{f"{k}_ms": ph.get(k, 0.0) for k in ("draft", "target", "verify", "update")},
+                             "kernel_total_ms": tot, "idle_ms": wall - tot})
+                sd.graph = None
+                del sd
+                torch.cuda.empty_cache()
+                for r in rows[-2:]:
+                    print(f"parts B={B:<3d} {r['loop']:7s} K={K} {s:20s} wall={r['wall_step_ms']:7.2f} ms "
+                          f"draft={r['draft_ms']:6.2f} target={r['target_ms']:6.2f} verify={r['verify_ms']:6.3f} "
+                          f"update={r['update_ms']:5.2f} kernel={r['kernel_total_ms']:7.2f} idle={r['idle_ms']:7.2f} "
+                          f"acc={r['mean_accept']:.2f}", flush=True)
+    write_rows(out_dir() / "x6_ablation_parts.csv", rows)
 
 
 def report():
@@ -454,7 +573,7 @@ def report():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["mem", "ncu", "ncu-driver", "hf", "e2e", "report"])
+    ap.add_argument("mode", choices=["mem", "ncu", "ncu-driver", "hf", "e2e", "ablation", "parts", "report"])
     ap.add_argument("--unit", default="A")
     ap.add_argument("--strategy", default="flashinfer")
     ap.add_argument("--B", type=int, default=1)
@@ -470,6 +589,10 @@ def main():
         hf()
     elif a.mode == "e2e":
         e2e()
+    elif a.mode == "ablation":
+        e2e(ablation=True, out_name="x6_ablation_e2e")
+    elif a.mode == "parts":
+        parts()
     else:
         report()
 

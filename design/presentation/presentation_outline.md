@@ -23,6 +23,19 @@
 
 ---
 
+## 0.4 확정 발표 흐름 (11/30, 5단계) — 그림·숫자 연결
+
+개선 방법은 **세 가지**: ① step 전체 CUDA Graph(loop의 순차 launch 제거) ② Logits-Fused 검증(S4, 확률 텐서 제거) ③ K 선택(버려지는 draft 제거).
+"HF 대비"는 HF 공식 assisted generation 대비, "기준 loop 대비"는 우리 HF 구조 loop(K=8, Softmax + FlashInfer) 대비.
+
+| 단계 | 내용 | 그림 (`figures/out/`) | 핵심 숫자 |
+|---|---|---|---|
+| 1 | speculative decoding 간단 설명 | `c1130_c1_sd_overview` | draft K번 → target 1번 → 수락/보정 |
+| 2 | 기존 처리 방식과 순차적인 부분: draft K번 순차 forward, CPU가 kernel을 하나씩 launch, 검증의 softmax → FP32 확률 → sampler 왕복 | `c1130_c2_sequential_parts`, `r1130_f4_step_breakdown`, (보조) `fig5_sequential_to_parallel` | B=1 step 234 ms 중 GPU 45 ms(GPU 81% 대기), 토큰당 kernel launch 1459·동기화 6.6(HF 공식), 검증 시간의 64–96%가 softmax, K=8 draft의 61% 버려짐 |
+| 3 | 세 가지 개선: (a) CUDA Graph (b) Logits-Fused (c) K 선택 | `c1130_c3_three_fixes`, (b) `fig1b_decomposition_logits`·`r1130_f2`·`r1130_f3`·`r1130_f8`·`r1130_f1`, (c) `r1130_f5_k_sweep` | (a) launch 1459 → 0.8/토큰, 동기화 0, step 234 → 41 ms (b) 검증 B=64 4.48 → 0.49 ms, DRAM 3575 → 371 MiB, 추가 메모리 0.96 GiB → 0 (c) 최적 K=2, graph B=1 97 → 148 tok/s |
+| 4 | 베이스라인과 전체 decoding 개선율 | `r1130_f7_e2e_time` 또는 `r1130_f9_ablation_e2e`(같은 job, 최종) | 128토큰: HF 공식 대비 B=1 약 3.5–3.8배(같은 job 3.48배, X5 3.76배), 기준 loop 대비 B=64 1.9–2.0배. HF 공식은 batch 1만 지원 |
+| 5 | ablation: 방법별 단독·조합, 파트별 개선 | `r1130_f9_ablation_e2e`, `r1130_f10_ablation_parts`, (보조) `r1130_f6_ladder` | 단독(B=1/B=64, 기준 loop 대비): S4 0.98/0.99, Graph 3.61/1.26, K=2 1.64/1.78 → 셋 모두 5.88/1.90. 파트: Graph는 GPU 대기 제거(B=1 45 → 12 ms/token), K=2는 draft 계산 감소, S4는 검증 파트 약 10배 감소(전체 1–5%). PROGRESS §5.11 |
+
 ## 0.5 발표의 뼈대: 기존 프레임워크가 못하는 점 → 우리가 고친 점 → 테스트 (11/30 추가)
 
 발표 전체를 아래 표 한 장으로 묶는다. 1부(S3)에서 왼쪽 두 열(한계와 근거)을 보여 주고, 2–4부의 각 결과 슬라이드가 한 행씩 답한다. 마지막 결론 슬라이드에서 이 표를 결과 열까지 채워 다시 보여 준다.

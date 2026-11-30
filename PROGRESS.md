@@ -272,6 +272,38 @@ graph의 step 시간 배율 (dynamic 대비, 검증 전략 3개 모두 비슷):
 - B=64 전체 시간 배율(1.96)이 step 배율(2.67)보다 작은 이유: prompt 처리 약 1.2 s(graph 아님, 전체의 16%), batch 안 가장 느린 요청이 128개를 채울 때까지 기다림.
 - 전체 시간에서 S4 vs FlashInfer: B=64 K=2 7.66 vs 7.73 s(0.9%), B=1은 차이 없음.
 
+### 5.11 ablation: 세 방법(step CUDA Graph, S4, K=2)의 단독·조합 효과 (11/30 보강, RTX 3090, 0.5B→1.5B)
+**전체 decoding 시간** (`results/framework_gaps/b04/x6_ablation_e2e_summary.csv`, job 931050, 요청당 128토큰, prompt 처리 포함, 세션 5회 median, 같은 job):
+
+| 구성 | B=1 시간 | B=1 기준 loop 대비 | B=64 시간 | B=64 기준 loop 대비 |
+|---|---|---|---|---|
+| HF 공식 assisted generation (K=8) | 3.41 s | 1.70 | – (batch 1만) | – |
+| 기준 loop (dynamic, K=8, Softmax + FlashInfer) | 5.80 s | 1.00 | 14.07 s | 1.00 |
+| + S4만 | 5.89 s | 0.98 | 14.14 s | 0.99 |
+| + Graph만 | 1.60 s | 3.61 | 11.20 s | 1.26 |
+| + K=2만 | 3.53 s | 1.64 | 7.91 s | 1.78 |
+| Graph + S4 | 1.67 s | 3.46 | 10.63 s | 1.32 |
+| Graph + K=2 | 0.97 s | 5.95 | 7.52 s | 1.87 |
+| S4 + K=2 | 3.81 s | 1.52 | 7.83 s | 1.80 |
+| **세 방법 모두** | **0.99 s** | **5.88 (HF 대비 3.48)** | **7.42 s** | **1.90 (세션별 1.96)** |
+
+(배율은 median 시간의 비. 그림 `figures/out/r1130_f9_ablation_e2e`. HF 대비 배율은 X5(별도 job)에서 3.76, 이 job에서 3.48 → 발표는 "약 3.5–3.8배"로.)
+
+**파트별 시간, 생성 토큰당** (`x6_ablation_parts.csv`, job 931175, 그림 `r1130_f10_ablation_parts`):
+
+| 구성 | B=1 ms/token (GPU 계산 + GPU 대기) | B=1 검증 | B=64 ms/token | B=64 검증 |
+|---|---|---|---|---|
+| 기준 loop | 45.0 (11.7 + 33.3) | 0.05 | 71.0 (38.0 + 33.0) | 1.14 |
+| + S4 | 45.7 | 0.01 | 69.1 | 0.12 |
+| + Graph | 12.2 (대기 ≈ 0) | 0.04 | 39.4 | 1.14 |
+| Graph + S4 | 12.7 | 0.01 | 38.3 | 0.11 |
+| Graph + S4 + K=2 | 7.3 | 0.01 | 31.8 | 0.08 |
+
+- **방법마다 줄이는 파트가 다르다**: Graph는 GPU 대기(CPU launch·동기화)를 없앰(B=1에서 45 → 12 ms/token). K=2는 draft 계산을 줄임(버려지는 forward 제거, B=64에서 가장 큼). S4는 검증 파트를 약 10배 줄이지만(B=64 1.14 → 0.11 ms/token) step에서 비중이 작아 전체는 1–5%(B=64 Graph+S4 vs Graph: 10.63 vs 11.20 s, 5%).
+- B=1은 Graph가, B=64는 K 선택이 가장 큰 몫. 세 방법을 합치면 B=1 5.9배, B=64 1.9배.
+- Graph만 켜면 B=64에서 target GPU 시간이 61 → 66 ms/step으로 늘어남: StaticCache라 attention이 최대 길이를 읽음(향후 과제: rollback).
+- 측정 메모: 파트별 측정에서 B=1 dynamic + S4의 wall이 FlashInfer보다 15% 높게 두 번 나왔으나(195 vs 226 ms/step), J3(세션 10회)과 전체 시간 측정에서는 같음 → 측정 순서(직전 graph decoder 해제) 영향으로 보고, 그림의 B=1 wall은 전체 시간 측정 값을 씀. 첫 파트별 측정(16 step 1회)은 `x6_ablation_parts_v0.csv`로 남김.
+
 ## 6. 남은 작업
 
 | 우선 | 작업 | 메모 |

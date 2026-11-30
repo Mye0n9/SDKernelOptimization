@@ -293,3 +293,100 @@ if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     for f in (f1_kernel_speedup, f2_verify_breakdown, f3_ncu, f4_step_breakdown, f5_k_sweep, f6_ladder, f7_e2e, f8_memory):
         f()
+
+
+# ----------------------------------------------------------------------------- F9·F10 ablation (11/30 보강 측정)
+ABL_ORDER = [("dyn-K8-FI", "baseline loop\nK=8, Softmax+FI"), ("dyn-K8-S4", "+ S4 only"),
+             ("graph-K8-FI", "+ Graph only"), ("dyn-K2-FI", "+ K=2 only"),
+             ("graph-K8-S4", "Graph + S4"), ("graph-K2-FI", "Graph + K=2"), ("dyn-K2-S4", "S4 + K=2"),
+             ("graph-K2-S4", "all three")]
+
+
+def _abl_color(label):
+    n = sum(x in label for x in ("graph", "S4")) + ("K2" in label)
+    return {0: BASE, 1: "#9cc3ee", 2: "#5a9ee6", 3: C["s4"]}[n]
+
+
+def f9_ablation_e2e():
+    p = glob.glob(str(R / "framework_gaps/*/x6_ablation_e2e_summary.csv"))
+    if not p:
+        print("x6_ablation_e2e_summary.csv 없음 → F9 건너뜀")
+        return
+    d = {(int(r["B"]), r["label"]): r for r in rows(p[0])}
+    fig, axs = plt.subplots(1, 2, figsize=(12, 4.2), gridspec_kw={"wspace": 0.22})
+    for ax, B in zip(axs, [1, 64]):
+        items = ([("HF", "HF assisted\ngenerate (K=8)")] if (B, "HF") in d else []) + ABL_ORDER
+        y = [float(d[(B, k)]["wall_s"]) for k, _ in items]
+        base = float(d[(B, "dyn-K8-FI")]["wall_s"])
+        cols = [BASE_DARK if k == "HF" else _abl_color(k) for k, _ in items]
+        bars = ax.bar(range(len(items)), y, color=cols, width=0.68)
+        for i, br in enumerate(bars):
+            ax.annotate(f"{y[i]:.2f}s\n{base / y[i]:.2f}x", (br.get_x() + br.get_width() / 2, y[i]), xytext=(0, 3),
+                        textcoords="offset points", ha="center", fontsize=7.5, color=TEXT)
+        ax.set_xticks(range(len(items)), [l for _, l in items], fontsize=7.2, rotation=35, ha="right")
+        ax.set_ylim(0, max(y) * 1.25)
+        ax.set_ylabel("time for 128 new tokens (s)")
+        ax.set_title(f"B={B}" + ("   (HF: batch 1 only)" if B == 64 else "") + "   ratio = vs baseline loop")
+    fig.suptitle("Ablation: each method alone and combined (end-to-end, prefill included)", x=0.06, ha="left",
+                 fontsize=11, weight="bold", y=1.02)
+    save(fig, "f9_ablation_e2e", y=-0.12, note="Qwen2.5 0.5B -> 1.5B, 128 new tokens per request, 5 sessions (median), same job. "
+         "Color depth = number of methods on (gray: none, light: one, mid: two, blue: all three). Source: results/framework_gaps/*/x6_ablation_e2e_summary.csv")
+
+
+def f10_ablation_parts():
+    p = glob.glob(str(R / "framework_gaps/*/x6_ablation_parts.csv"))
+    if not p:
+        print("x6_ablation_parts.csv 없음 → F10 건너뜀")
+        return
+    rs = rows(p[0])
+    # 토큰당 시간 = step 시간 / (수락 길이 + 1). 수락 길이는 J1(세션 5회·여러 요청)의 (B, K)별 평균을 모든 조합에 공통으로 쓴다
+    # (이 profile은 16 step·요청 1개라 B=1에서 조합마다 수락 길이가 1.2–2.6개로 흔들림. 기대값은 조합과 무관)
+    accs = {(int(r["B"]), int(r["K"])): float(r["mean_accept_pooled"])
+            for r in rows(R / "decode_graph/graph_k_v1_summary.csv") if r["pair"] == "0.5b-1.5b"}
+    # B=1의 wall: 같은 job의 전체 시간 측정(세션 5회, prompt 처리 제외, 128토큰)에서 토큰당 시간.
+    # (파트별 측정의 dynamic+S4 B=1 wall은 측정 순서 영향으로 15% 높게 나와 쓰지 않음. J3·전체 시간에서는 FI와 같음)
+    e2e = {r["label"]: r for r in rows(glob.glob(str(R / "framework_gaps/*/x6_ablation_e2e_summary.csv"))[0]) if r["B"] == "1"}
+    e2e_label = {("dynamic", 8, "softmax+flashinfer"): "dyn-K8-FI", ("dynamic", 8, "s4"): "dyn-K8-S4",
+                 ("graph", 8, "softmax+flashinfer"): "graph-K8-FI", ("graph", 8, "s4"): "graph-K8-S4", ("graph", 2, "s4"): "graph-K2-S4"}
+    key = {("dynamic", 8, "softmax+flashinfer"): "baseline\nK=8, Softmax+FI", ("dynamic", 8, "s4"): "+ S4",
+           ("graph", 8, "softmax+flashinfer"): "+ Graph", ("graph", 8, "s4"): "Graph + S4",
+           ("graph", 2, "s4"): "Graph + S4\n+ K=2"}
+    parts_ = [("draft_ms", "draft", "#7f9cc4"), ("target_ms", "target", "#c4a37f"), ("verify_ms", "verification", C["s4"]),
+              ("update_ms", "update", "#b5b5b5"), ("idle_ms", "GPU idle (CPU launch / sync)", "#e3e3e3")]
+    fig, axs = plt.subplots(1, 2, figsize=(12, 4.0), gridspec_kw={"wspace": 0.22})
+    for ax, B in zip(axs, [1, 64]):
+        sel = [(lab, k3, next(r for r in rs if int(r["B"]) == B and r["loop"] == k3[0] and int(r["K"]) == k3[1]
+                               and r["strategy"] == k3[2])) for k3, lab in key.items()]
+        for i, (lab, k3, r) in enumerate(sel):
+            bottom = 0.0
+            tok = accs[(B, int(r["K"]))] + 1
+            if B == 1:
+                er = e2e[e2e_label[k3]]
+                wall_pt = (float(er["wall_s"]) - float(er["prefill_ms"]) / 1e3) / 128 * 1e3
+            else:
+                wall_pt = float(r["wall_step_ms"]) / tok
+            kern_pt = sum(float(r[k]) for k, *_ in parts_[:4]) / tok
+            for k, name, c in parts_:
+                v = (max(wall_pt - kern_pt, 0.0) if k == "idle_ms" else float(r[k]) / tok)  # 생성 토큰당 ms
+                ax.bar(i, v, bottom=bottom, color=c, width=0.62, edgecolor=SURF, linewidth=1, label=name if i == 0 else None)
+                if k == "verify_ms":
+                    ax.annotate(f"verify {v:.2f}", (i + 0.33, bottom + v / 2), fontsize=7, color=C["s4"], va="center")
+                bottom += v
+            ax.annotate(f"{bottom:.1f} ms/token", (i, bottom), xytext=(0, 3), textcoords="offset points", ha="center",
+                        fontsize=7.8, color=TEXT)
+        ax.set_xticks(range(len(sel)), [l for l, *_ in sel], fontsize=8)
+        ax.set_ylabel("ms per generated token")
+        ax.set_title(f"B={B}")
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.12)
+    axs[0].legend(loc="upper right", fontsize=8)
+    fig.suptitle("Where each method saves time (per generated token)", x=0.06, ha="left", fontsize=11, weight="bold", y=1.02)
+    save(fig, "f10_ablation_parts", y=-0.06, note="Qwen2.5 0.5B -> 1.5B. Segments = GPU kernel time per phase (profiler, graph configs profiled "
+         "without the graph, same kernels), divided by tokens per step (accepted + 1, mean acceptance per (B, K) from the K sweep). "
+         "Idle = wall - kernel sum (clipped at 0); wall per token: B=1 from the 5-session end-to-end run (prefill excluded), "
+         "B=64 from the profiling run (median of 3x16 steps; the end-to-end B=64 time also includes waiting for the slowest request). "
+         "Source: results/framework_gaps/*/x6_ablation_parts.csv")
+
+
+if __name__ == "__main__":
+    f9_ablation_e2e()
+    f10_ablation_parts()
