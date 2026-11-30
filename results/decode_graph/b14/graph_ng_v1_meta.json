@@ -1,0 +1,24 @@
+{
+  "host": "b14",
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "torch": "2.8.0+cu128",
+  "git_sha": "417179378255eb627ee010d06c204a405510aa50",
+  "git_dirty": true,
+  "time": "2026-11-30T10:21:24+0900",
+  "prompt_len": 256,
+  "sessions": 5,
+  "steps": 32,
+  "warmup_steps": 4,
+  "strategies": [
+    "onehot+flashinfer",
+    "onehot+s3",
+    "onehot+s4"
+  ],
+  "modes": [
+    "graph"
+  ],
+  "attn": "sdpa",
+  "draft": "ngram",
+  "ngram": 3,
+  "draft_sampler": "gumbel-max"
+}

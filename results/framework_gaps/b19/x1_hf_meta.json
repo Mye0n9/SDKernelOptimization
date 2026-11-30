@@ -1,0 +1,21 @@
+{
+  "pair": "0.5b-1.5b",
+  "K": 8,
+  "new_tokens": 128,
+  "sessions": 5,
+  "our_steps": 32,
+  "b2_result": "ValueError: assisted generate is only supported for batch_size = 1",
+  "transformers": "5.23.0",
+  "gen_kwargs": {
+    "do_sample": true,
+    "temperature": 1.0,
+    "top_k": 0,
+    "top_p": 1.0,
+    "max_new_tokens": 128,
+    "min_new_tokens": 128,
+    "num_assistant_tokens": 8,
+    "num_assistant_tokens_schedule": "constant",
+    "assistant_confidence_threshold": 0.0,
+    "pad_token_id": 151643
+  }
+}
