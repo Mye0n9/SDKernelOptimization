@@ -142,6 +142,43 @@ def prompts(dataset: str, n: int, seed: int = 0) -> list[str]:
     raise ValueError(dataset)
 
 
+def fewshot_token_prompts(dataset: str, n: int, tok, L: int, seed: int = 0) -> tuple[list[list[int]], int]:
+    """HumanEval·GSM8K는 문제 하나가 L(256) 토큰보다 짧으므로 few-shot 예시를 앞에 붙여 L 토큰 이상으로 만든 뒤
+    마지막 L 토큰을 쓴다(대상 문제는 항상 끝에 온다).
+
+    - gsm8k: test 문제(섞음) 앞에 train의 "Question/Answer"(풀이 포함) 예시를 붙인다. 대상 "Question: q\nAnswer:".
+    - humaneval: 대상 문제 prompt 앞에 다른 문제의 prompt + 정답 코드를 붙인다. 164문제라 n > 164면 순환하고,
+      순환 회차마다 다른 예시를 붙인다(마지막 L 토큰이 대상 문제만으로 채워지면 같은 prompt가 됨).
+    반환: (토큰 id 목록 n개, 서로 다른 prompt 수)
+    """
+    rng = random.Random(seed)
+    if dataset == "gsm8k":
+        test = _parquet(_hf_file("openai/gsm8k", "main/test-00000-of-00001.parquet"))
+        train = _parquet(_hf_file("openai/gsm8k", "main/train-00000-of-00001.parquet"))
+        rng.shuffle(test)
+        targets = [f"Question: {r['question']}\nAnswer:" for r in test]
+        shots = [f"Question: {r['question']}\nAnswer: {r['answer']}\n\n" for r in train]
+    elif dataset == "humaneval":
+        rows = _parquet(_hf_file("openai_humaneval", "openai_humaneval/test-00000-of-00001.parquet"))
+        rng.shuffle(rows)
+        targets = [r["prompt"] for r in rows]
+        shots = [r["prompt"] + r["canonical_solution"] + "\n\n" for r in rows]
+    else:
+        raise ValueError(dataset)
+    out = []
+    for i in range(n):
+        t = targets[i % len(targets)]
+        r = random.Random(seed * 1000003 + i)
+        ctx = ""
+        while len(tok(ctx + t).input_ids) < L:
+            sh = shots[r.randrange(len(shots))]
+            if sh.startswith(t):  # humaneval: 대상 문제 자신의 정답은 예시로 쓰지 않음
+                continue
+            ctx = sh + ctx
+        out.append(tok(ctx + t).input_ids[-L:])
+    return out, len({tuple(x) for x in out})
+
+
 # ----------------------------------------------------------------------------- draft sources
 def prompt_lookup(tokens: list[int], k: int, max_n: int = 3) -> tuple[list[int], bool]:
     """PLD: 마지막 n-gram(n=max_n..1)이 앞에서 가장 최근에 나온 곳 뒤의 token을 후보로 쓴다.

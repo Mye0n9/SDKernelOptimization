@@ -482,7 +482,143 @@ def f12_e2e_consistency():
                  "Bar = mean, error bar = sample std, dots = sessions. CV = std / mean. Blue ratio = per-session wall(reference) / wall(config), mean ± std (B=1: HF, B=64: baseline loop).")
 
 
+# ----------------------------------------------------------------------------- F13–F15 (12/04): 데이터셋 일반화, K 선택, SonicSampler
+DATASETS = [("sharegpt", "ShareGPT (chat)"), ("humaneval", "HumanEval (code)"), ("gsm8k", "GSM8K (math)")]
+
+
+def _ds_summary(ds, kind):
+    """kind: ablation | kselect | ngram. ShareGPT의 ablation은 x6_ablation_e2e_n10, n-gram은 x5_e2e_n10(K=4)."""
+    if ds == "sharegpt":
+        stem = {"ablation": "x6_ablation_e2e_n10_summary.csv", "ngram": "x5_e2e_n10_summary.csv"}.get(kind)
+        p = glob.glob(str(R / f"framework_gaps/*/{stem}")) if stem else []
+    else:
+        p = glob.glob(str(R / f"framework_gaps/*/data_{ds}/x8_{kind}_n10_summary.csv"))
+    return {(int(r["B"]), r["label"]): r for r in rows(p[0])} if p else {}
+
+
+def f13_datasets():
+    cfgs = [("graph-K8-FI", "Graph only", "#9cc3ee"), ("dyn-K2-FI", "K=2 only", "#c9def5"),
+            ("dyn-K8-S4", "S4 only", "#e3eefb"), ("graph-K2-S4", "all three", C["s4"])]
+    fig, axs = plt.subplots(1, 2, figsize=(12, 4.0), gridspec_kw={"wspace": 0.2})
+    w = 0.2
+    for ax, B in zip(axs, [1, 64]):
+        for j, (lab, name, col) in enumerate(cfgs):
+            ys, es = [], []
+            for ds, _ in DATASETS:
+                r = _ds_summary(ds, "ablation").get((B, lab))
+                if B == 1 and r is not None:  # B=1은 기준 loop 대비로 통일(HF 대비는 별도 표기)
+                    base = _ds_summary(ds, "ablation")[(1, "dyn-K8-FI")]
+                    ys.append(float(base["wall_mean_s"]) / float(r["wall_mean_s"]))
+                    es.append(ys[-1] * ((float(r["wall_std_s"]) / float(r["wall_mean_s"])) ** 2
+                                        + (float(base["wall_std_s"]) / float(base["wall_mean_s"])) ** 2) ** 0.5)
+                else:
+                    ys.append(float(r["x_mean"]) if r else np.nan)
+                    es.append(float(r["x_std"]) if r else np.nan)
+            xs = np.arange(len(DATASETS)) + (j - 1.5) * w
+            ax.bar(xs, ys, w, yerr=es, capsize=3, color=col, edgecolor=SURF, label=name, error_kw={"lw": 1})
+            for x, y in zip(xs, ys):
+                ax.annotate(f"{y:.2f}", (x, y), xytext=(0, 9), textcoords="offset points", ha="center", fontsize=6.8)
+        if B == 1:
+            for i, (ds, _) in enumerate(DATASETS):
+                r = _ds_summary(ds, "ablation")[(1, "graph-K2-S4")]
+                ax.annotate(f"vs HF: {float(r['x_mean']):.2f}±{float(r['x_std']):.2f}x", (i + 1.5 * w, 0.3),
+                            ha="center", fontsize=6.8, color="white", weight="bold", rotation=90)
+        ax.axhline(1, color=TEXT2, lw=0.8, ls="--")
+        ax.set_xticks(range(len(DATASETS)), [l for _, l in DATASETS])
+        ax.set_ylabel("speedup vs baseline loop (x)")
+        ax.set_title(f"B={B}" + ("  (ratio of mean times; white: all three vs HF, paired)" if B == 1
+                                 else "  (paired per-session ratio, mean ± std)"), fontsize=9.5)
+    axs[0].legend(fontsize=8, loc="upper left")
+    fig.suptitle("Same gains on chat, code and math prompts (10 sessions each, end-to-end, 128 tokens)", x=0.06,
+                 ha="left", fontsize=11, weight="bold", y=1.03)
+    save(fig, "f13_datasets", y=-0.05, note="Qwen2.5 0.5B -> 1.5B, T=1. HumanEval/GSM8K prompts: few-shot examples prepended so "
+         "each prompt is the last 256 tokens with the target problem at the end (GSM8K: 641/641 distinct, HumanEval: 604/641, "
+         "164 problems cycled). HumanEval and GSM8K jobs ran concurrently on one node (b09, separate GPUs). Sources: "
+         "results/framework_gaps/b28/x6_ablation_e2e_n10*, results/framework_gaps/b09/data_*/x8_ablation_n10*")
+
+
+def f14_kselect():
+    fig, axs = plt.subplots(1, 2, figsize=(11, 3.6), gridspec_kw={"wspace": 0.22})
+    cols = {"sharegpt": BASE_DARK, "humaneval": C["s3"], "gsm8k": C["s2"]}
+    for ax, B in zip(axs, [1, 64]):
+        for di, (ds, name) in enumerate(DATASETS):
+            d = _ds_summary(ds, "kselect") or _ds_summary(ds, "ablation")
+            ks = sorted(int(l.split("-")[1][1:]) for (b, l) in d if b == B and l.startswith("graph-") and l.endswith("-S4"))
+            if not ks:
+                continue
+            m = [float(d[(B, f"graph-K{k}-S4")]["wall_mean_s"]) for k in ks]
+            e = [float(d[(B, f"graph-K{k}-S4")]["wall_std_s"]) for k in ks]
+            ax.errorbar(ks, m, yerr=e, marker="o", ms=4, capsize=3, color=cols[ds], label=name + ("" if len(ks) > 2 else " (K=2, 8 only)"))
+            kb = ks[int(np.argmin(m))]
+            ax.annotate(f"{name.split()[0]}: best K={kb}", (0.98, 0.30 - 0.08 * di), xycoords="axes fraction", ha="right",
+                        fontsize=7.5, color=cols[ds], weight="bold")
+        ax.set_xlabel("draft length K")
+        ax.set_ylabel("time for 128 new tokens (s)")
+        ax.set_title(f"B={B}, Graph + S4 (mean ± std, 10 sessions)", fontsize=9.5)
+    axs[0].legend(fontsize=8)
+    fig.suptitle("K selection: K=2-3 is best on every dataset", x=0.06, ha="left", fontsize=11, weight="bold", y=1.03)
+    save(fig, "f14_kselect", "Higher acceptance on code/math moves the optimum only from K=2 to K=3 at B=64, and that "
+         "difference is within one std. Sources: results/framework_gaps/b09/data_*/x8_kselect_n10*, ShareGPT from the ablation run.")
+
+
+def f15_sonic():
+    p = glob.glob(str(R / "sonic_compare/*/sonic.csv"))
+    if not p:
+        print("sonic.csv 없음 → F15 건너뜀")
+        return
+    d = Path(p[0]).parent
+    rs = list(csv.DictReader((d / "ours.csv").open())) + list(csv.DictReader((d / "sonic.csv").open()))
+    w = "sharegpt__model-qwen0.5b-1.5b__T1"
+    t = {(int(r["B"]), r["strategy"]): float(r["ms"]) * 1e3 for r in rs if r["workload"] == w and r["impl"] != "stats"}
+    Bs = [1, 4, 16, 64]
+    fig, (a, b) = plt.subplots(1, 2, figsize=(12, 4.0), gridspec_kw={"wspace": 0.28, "width_ratios": [3, 2]})
+    lines = [("softmax+flashinfer", None, "Softmax + FlashInfer (exact)", BASE, "-"),
+             ("sonic +draft softmax", "noise refresh", "SonicSampler + draft softmax + noise refresh", "#9b8fd6", "--"),
+             ("sonic kernel", "noise refresh", "SonicSampler kernel + noise refresh", "#9b8fd6", "-"),
+             ("sonic kernel", None, "SonicSampler kernel only (draft probs given)", "#c9c1ee", ":"),
+             ("s4", None, "S4 Logits-Fused (ours, exact)", C["s4"], "-")]
+    for k1, k2, lab, c, ls in lines:
+        y = [t[(B, k1)] + (t[(B, k2)] if k2 else 0) for B in Bs]
+        a.plot(Bs, y, marker="o", ms=4, color=c, ls=ls, label=lab)
+    for B in Bs:
+        r = (t[(B, "sonic kernel")] + t[(B, "noise refresh")]) / t[(B, "s4")]
+        a.annotate(f"{r:.1f}x", (B, t[(B, "s4")]), xytext=(9, -10), textcoords="offset points", ha="left", fontsize=7.5,
+                   color=C["s4"])
+    a.set_xscale("log", base=2)
+    a.set_yscale("log")
+    a.set_xticks(Bs, [str(x) for x in Bs])
+    a.set_xlabel("batch size B")
+    a.set_ylabel("verification time per call (us)")
+    a.set_title("ShareGPT, K=8, V=151,936 (blue: Sonic kernel + refresh / S4)", fontsize=9.5)
+    a.legend(fontsize=7.3, loc="upper left")
+    st = {r["workload"]: dict(kv.split("=") for kv in r["extra"].split(";")) for r in rs if r["impl"] == "stats"}
+    names = [("sharegpt__model-qwen0.5b-1.5b__T1", "ShareGPT"), ("humaneval__model-qwen0.5b-1.5b__T1", "HumanEval"),
+             ("gsm8k__model-qwen0.5b-1.5b__T1", "GSM8K"), ("sharegpt__ngram-qwen1.5b__T1", "ShareGPT\nn-gram")]
+    x = np.arange(len(names))
+    mean = [100 * float(st[n]["mean"]) for n, _ in names]
+    frac = [100 * float(st[n]["frac>1e-2"]) for n, _ in names]
+    b.bar(x - 0.18, mean, 0.36, color="#9b8fd6", label="mean dropped mass (%)")
+    b.bar(x + 0.18, frac, 0.36, color="#d9d3f3", label="positions dropping > 1% (%)")
+    for i in range(len(names)):
+        b.annotate(f"{mean[i]:.1f}", (i - 0.18, mean[i]), xytext=(0, 2), textcoords="offset points", ha="center", fontsize=7.5)
+        b.annotate(f"{frac[i]:.0f}", (i + 0.18, frac[i]), xytext=(0, 2), textcoords="offset points", ha="center", fontsize=7.5)
+    b.set_xticks(x, [l for _, l in names], fontsize=8)
+    b.set_ylabel("%")
+    b.set_title("SonicSampler keeps only the top-128 target tokens (T=1)", fontsize=9.5)
+    b.legend(fontsize=7.5)
+    fig.suptitle("vs SonicSampler (official code, RTX 3090): S4 is 2.4-4.6x faster and exact", x=0.06, ha="left",
+                 fontsize=11, weight="bold", y=1.03)
+    save(fig, "f15_sonic", y=-0.05, note="SonicSampler github.com/tachyontrails/sonic-sampler @cf51dd8 (v1.0.0), Python 3.12, "
+         "Triton 3.5.1. RTX 3090 (sm_86) is not an officially supported target: sm90 dispatch table borrowed, PDL off. "
+         "Same dumped logits, same CUDA-Graph timer, same node. Noise refresh = per-step Gumbel [B,K+1,V] bf16 + uniform "
+         "(our kernels draw randoms inside, so S4 time includes them). Sonic renormalizes the target over its top-128 "
+         "candidates (ops/multistep.py:215); dropped mass measured on the dumps. Source: " + str(d.relative_to(R.parent)))
+
+
 if __name__ == "__main__":
+    f13_datasets()
+    f14_kselect()
+    f15_sonic()
     f9_ablation_e2e()
     f10_ablation_parts()
     f11_ablation_consistency()

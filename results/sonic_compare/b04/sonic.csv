@@ -1,0 +1,45 @@
+impl,workload,kind,B,strategy,ms,mean_accept,extra,host,gpu
+sonic,sharegpt__model-qwen0.5b-1.5b__T1,dense,1,sonic kernel,0.06481919884681701,0.21875,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__model-qwen0.5b-1.5b__T1,dense,1,noise refresh,0.0144896000623703,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__model-qwen0.5b-1.5b__T1,dense,1,sonic +draft softmax,0.1350912034511566,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__model-qwen0.5b-1.5b__T1,dense,4,sonic kernel,0.11284480094909669,2.51171875,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__model-qwen0.5b-1.5b__T1,dense,4,noise refresh,0.048793599009513855,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__model-qwen0.5b-1.5b__T1,dense,4,sonic +draft softmax,0.2648576021194458,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__model-qwen0.5b-1.5b__T1,dense,16,sonic kernel,0.37114880084991453,2.6455078125,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__model-qwen0.5b-1.5b__T1,dense,16,noise refresh,0.17976319789886475,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__model-qwen0.5b-1.5b__T1,dense,16,sonic +draft softmax,0.9869800090789795,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__model-qwen0.5b-1.5b__T1,dense,64,sonic kernel,1.3338367938995361,2.755126953125,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__model-qwen0.5b-1.5b__T1,dense,64,noise refresh,0.7052288055419922,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__model-qwen0.5b-1.5b__T1,dense,64,sonic +draft softmax,3.906380844116211,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,humaneval__model-qwen0.5b-1.5b__T1,dense,1,sonic kernel,0.06455839872360229,8.0,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,humaneval__model-qwen0.5b-1.5b__T1,dense,1,noise refresh,0.014484800398349762,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,humaneval__model-qwen0.5b-1.5b__T1,dense,1,sonic +draft softmax,0.13460479974746703,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,humaneval__model-qwen0.5b-1.5b__T1,dense,4,sonic kernel,0.10039600133895873,5.09765625,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,humaneval__model-qwen0.5b-1.5b__T1,dense,4,noise refresh,0.045900800824165346,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,humaneval__model-qwen0.5b-1.5b__T1,dense,4,sonic +draft softmax,0.2683647990226745,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,humaneval__model-qwen0.5b-1.5b__T1,dense,16,sonic kernel,0.34140160083770754,3.9052734375,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,humaneval__model-qwen0.5b-1.5b__T1,dense,16,noise refresh,0.18094079494476317,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,humaneval__model-qwen0.5b-1.5b__T1,dense,16,sonic +draft softmax,0.9870831966400146,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,humaneval__model-qwen0.5b-1.5b__T1,dense,64,sonic kernel,1.3445631980895996,3.948486328125,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,humaneval__model-qwen0.5b-1.5b__T1,dense,64,noise refresh,0.7052288055419922,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,humaneval__model-qwen0.5b-1.5b__T1,dense,64,sonic +draft softmax,3.907251167297363,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,gsm8k__model-qwen0.5b-1.5b__T1,dense,1,sonic kernel,0.06461439728736877,3.71875,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,gsm8k__model-qwen0.5b-1.5b__T1,dense,1,noise refresh,0.0144896000623703,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,gsm8k__model-qwen0.5b-1.5b__T1,dense,1,sonic +draft softmax,0.13488640189170836,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,gsm8k__model-qwen0.5b-1.5b__T1,dense,4,sonic kernel,0.09978880286216736,5.59765625,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,gsm8k__model-qwen0.5b-1.5b__T1,dense,4,noise refresh,0.045824000239372255,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,gsm8k__model-qwen0.5b-1.5b__T1,dense,4,sonic +draft softmax,0.2683351993560791,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,gsm8k__model-qwen0.5b-1.5b__T1,dense,16,sonic kernel,0.3442176103591919,4.5439453125,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,gsm8k__model-qwen0.5b-1.5b__T1,dense,16,noise refresh,0.18101759552955626,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,gsm8k__model-qwen0.5b-1.5b__T1,dense,16,sonic +draft softmax,0.9895895957946776,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,gsm8k__model-qwen0.5b-1.5b__T1,dense,64,sonic kernel,1.344972801208496,4.55712890625,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,gsm8k__model-qwen0.5b-1.5b__T1,dense,64,noise refresh,0.7080703973770142,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,gsm8k__model-qwen0.5b-1.5b__T1,dense,64,sonic +draft softmax,3.906662368774414,nan,version=1.0.0;indicator=0x0;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__ngram-qwen1.5b__T1,onehot,1,sonic kernel,0.06451200246810913,0.015625,version=1.0.0;indicator=0x800;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__ngram-qwen1.5b__T1,onehot,1,noise refresh,0.0144896000623703,nan,version=1.0.0;indicator=0x800;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__ngram-qwen1.5b__T1,onehot,4,sonic kernel,0.11422719955444335,0.2421875,version=1.0.0;indicator=0x800;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__ngram-qwen1.5b__T1,onehot,4,noise refresh,0.048793599009513855,nan,version=1.0.0;indicator=0x800;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__ngram-qwen1.5b__T1,onehot,16,sonic kernel,0.341811203956604,0.197265625,version=1.0.0;indicator=0x800;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__ngram-qwen1.5b__T1,onehot,16,noise refresh,0.1815280020236969,nan,version=1.0.0;indicator=0x800;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__ngram-qwen1.5b__T1,onehot,64,sonic kernel,1.3437952041625976,0.14111328125,version=1.0.0;indicator=0x800;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
+sonic,sharegpt__ngram-qwen1.5b__T1,onehot,64,noise refresh,0.707583999633789,nan,version=1.0.0;indicator=0x800;block_n=4096;pdl=False;arch_table=90,b04,NVIDIA GeForce RTX 3090
