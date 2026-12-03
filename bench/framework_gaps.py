@@ -429,16 +429,24 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
             rs = [r for r in rows if r["B"] == B and r["label"] == lab]
             xs = [b["wall_s"] / r["wall_s"] for r in rs for b in rows
                   if b["B"] == B and b["label"] == base_label and b["session"] == r["session"]]
-            summ.append({"B": B, "label": lab, "sessions": len(rs), "wall_s": float(np.median([r["wall_s"] for r in rs])),
+            ws = np.array([r["wall_s"] for r in rs])
+            ts = np.array([r["tokens_per_s"] for r in rs])
+            sd = lambda a: float(np.std(a, ddof=1)) if len(a) > 1 else float("nan")  # noqa: E731
+            summ.append({"B": B, "label": lab, "sessions": len(rs), "wall_s": float(np.median(ws)),
+                         "wall_mean_s": float(ws.mean()), "wall_std_s": sd(ws), "wall_cv": sd(ws) / float(ws.mean()),
+                         "tps_mean": float(ts.mean()), "tps_std": sd(ts),
+                         "x_mean": float(np.mean(xs)) if xs else float("nan"), "x_std": sd(xs) if xs else float("nan"),
+                         "x_min": float(np.min(xs)) if xs else float("nan"), "x_max": float(np.max(xs)) if xs else float("nan"),
                          "prefill_ms": float(np.median([r["prefill_s"] for r in rs])) * 1e3,
                          "steps": float(np.median([r["steps"] for r in rs])),
                          "tokens_per_s": float(np.median([r["tokens_per_s"] for r in rs])),
                          f"x_vs_base": float(np.median(xs)) if xs else float("nan"), "base": base_label,
                          "all_complete": all(r["complete"] for r in rs)})
             r = summ[-1]
-            print(f"SUMMARY B={B:<3d} {lab:16s} wall={r['wall_s']:7.3f}s prefill={r['prefill_ms']:6.1f}ms "
-                  f"tok/s={r['tokens_per_s']:8.1f} x{r['x_vs_base']:5.2f} vs {base_label} complete={r['all_complete']}",
-                  flush=True)
+            print(f"SUMMARY B={B:<3d} {lab:16s} n={len(rs)} wall={r['wall_mean_s']:7.3f}±{r['wall_std_s']:.3f}s "
+                  f"(CV {100 * r['wall_cv']:4.1f}%) tok/s={r['tps_mean']:8.1f}±{r['tps_std']:6.1f} "
+                  f"x{r['x_mean']:5.2f}±{r['x_std']:.2f} [{r['x_min']:.2f}, {r['x_max']:.2f}] vs {base_label} "
+                  f"complete={r['all_complete']}", flush=True)
     write_rows(out_dir() / f"{out_name}_summary.csv", summ)
 
 
@@ -462,8 +470,15 @@ def _attribute(prof, steps):
     return {k: v / steps for k, v in out.items()}, total / steps
 
 
+def _stat(walls):
+    w = np.asarray(walls, dtype=float)
+    return {"wall_mean_ms": float(w.mean()), "wall_std_ms": float(w.std(ddof=1)) if len(w) > 1 else float("nan"),
+            "repeats": len(w)}
+
+
 @torch.inference_mode()
-def parts(pair="0.5b-1.5b", Bs=(1, 64), Ks=(8, 2), steps=16, prof_steps=4, repeats=3):
+def parts(pair="0.5b-1.5b", Bs=(1, 64), Ks=(8, 2), steps=16, prof_steps=4, repeats=3,
+          out_name="x6_ablation_parts"):
     """조합(loop × 검증 × K)마다 step당 wall 시간과 파트별 GPU kernel 시간(draft / target / verify / update).
 
     graph 조합은 같은 decoder를 graph 없이 profile해서 kernel 분해를 얻고(같은 kernel), wall은 graph replay로 잰다.
@@ -503,7 +518,7 @@ def parts(pair="0.5b-1.5b", Bs=(1, 64), Ks=(8, 2), steps=16, prof_steps=4, repea
                     ns += [dec.step(vfn, None, None, ev) for _ in range(steps)]
                     torch.cuda.synchronize()
                     walls.append((time.perf_counter() - t0) / steps * 1e3)
-                wall = float(np.median(walls))
+                wall, wstat = float(np.median(walls)), _stat(walls)
                 acc = float(torch.stack(ns).float().mean())
                 dec.prof = True  # profile은 짧게(HF loop는 step당 kernel 약 11,000개 → 이벤트 정리가 느림)
                 with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
@@ -512,7 +527,8 @@ def parts(pair="0.5b-1.5b", Bs=(1, 64), Ks=(8, 2), steps=16, prof_steps=4, repea
                     torch.cuda.synchronize()
                 dec.prof = False
                 ph, tot = _attribute(prof, prof_steps)
-                rows.append({"B": B, "loop": "dynamic", "K": K, "strategy": s, "wall_step_ms": wall, "mean_accept": acc,
+                rows.append({"B": B, "loop": "dynamic", "K": K, "strategy": s, "wall_step_ms": wall, **wstat,
+                             "mean_accept": acc,
                              **{f"{k}_ms": ph.get(k, 0.0) for k in ("draft", "target", "verify", "update")},
                              "kernel_total_ms": tot, "idle_ms": wall - tot})
                 del dec
@@ -532,7 +548,7 @@ def parts(pair="0.5b-1.5b", Bs=(1, 64), Ks=(8, 2), steps=16, prof_steps=4, repea
                     torch.cuda.synchronize()
                     walls.append((time.perf_counter() - t0) / steps * 1e3)
                     accs.append(float(sd.acc_sum) / (steps * B))
-                wall, acc = float(np.median(walls)), float(np.mean(accs))
+                wall, acc, wstat = float(np.median(walls)), float(np.mean(accs)), _stat(walls)
                 sd.prefill(prompt, 0)  # profile용 상태 초기화(cache 길이 안에서)
                 sd.prof = True
                 with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
@@ -541,7 +557,8 @@ def parts(pair="0.5b-1.5b", Bs=(1, 64), Ks=(8, 2), steps=16, prof_steps=4, repea
                     torch.cuda.synchronize()
                 sd.prof = False
                 ph, tot = _attribute(prof, prof_steps)
-                rows.append({"B": B, "loop": "graph", "K": K, "strategy": s, "wall_step_ms": wall, "mean_accept": acc,
+                rows.append({"B": B, "loop": "graph", "K": K, "strategy": s, "wall_step_ms": wall, **wstat,
+                             "mean_accept": acc,
                              **{f"{k}_ms": ph.get(k, 0.0) for k in ("draft", "target", "verify", "update")},
                              "kernel_total_ms": tot, "idle_ms": wall - tot})
                 sd.graph = None
@@ -549,10 +566,11 @@ def parts(pair="0.5b-1.5b", Bs=(1, 64), Ks=(8, 2), steps=16, prof_steps=4, repea
                 torch.cuda.empty_cache()
                 for r in rows[-2:]:
                     print(f"parts B={B:<3d} {r['loop']:7s} K={K} {s:20s} wall={r['wall_step_ms']:7.2f} ms "
+                          f"(mean {r['wall_mean_ms']:7.2f}±{r['wall_std_ms']:5.2f}, n={r['repeats']}) "
                           f"draft={r['draft_ms']:6.2f} target={r['target_ms']:6.2f} verify={r['verify_ms']:6.3f} "
                           f"update={r['update_ms']:5.2f} kernel={r['kernel_total_ms']:7.2f} idle={r['idle_ms']:7.2f} "
                           f"acc={r['mean_accept']:.2f}", flush=True)
-    write_rows(out_dir() / "x6_ablation_parts.csv", rows)
+    write_rows(out_dir() / f"{out_name}.csv", rows)
 
 
 def report():
@@ -578,6 +596,8 @@ def main():
     ap.add_argument("--strategy", default="flashinfer")
     ap.add_argument("--B", type=int, default=1)
     ap.add_argument("--K", type=int, default=8)
+    ap.add_argument("--n", type=int, default=0, help="e2e/ablation 세션 수, parts 반복 수 (0 = 기본값)")
+    ap.add_argument("--suffix", default="")
     a = ap.parse_args()
     if a.mode == "mem":
         mem()
@@ -588,11 +608,11 @@ def main():
     elif a.mode == "hf":
         hf()
     elif a.mode == "e2e":
-        e2e()
+        e2e(sessions=a.n or 5, out_name="x5_e2e" + a.suffix)
     elif a.mode == "ablation":
-        e2e(ablation=True, out_name="x6_ablation_e2e")
+        e2e(sessions=a.n or 5, ablation=True, out_name="x6_ablation_e2e" + a.suffix)
     elif a.mode == "parts":
-        parts()
+        parts(repeats=a.n or 3, out_name="x6_ablation_parts" + a.suffix)
     else:
         report()
 

@@ -33,8 +33,8 @@
 | 1 | speculative decoding 간단 설명 | `c1130_c1_sd_overview` | draft K번 → target 1번 → 수락/보정 |
 | 2 | 기존 처리 방식과 순차적인 부분: draft K번 순차 forward, CPU가 kernel을 하나씩 launch, 검증의 softmax → FP32 확률 → sampler 왕복 | `c1130_c2_sequential_parts`, `r1130_f4_step_breakdown`, (보조) `fig5_sequential_to_parallel` | B=1 step 234 ms 중 GPU 45 ms(GPU 81% 대기), 토큰당 kernel launch 1459·동기화 6.6(HF 공식), 검증 시간의 64–96%가 softmax, K=8 draft의 61% 버려짐 |
 | 3 | 세 가지 개선: (a) CUDA Graph (b) Logits-Fused (c) K 선택 | `c1130_c3_three_fixes`, (b) `fig1b_decomposition_logits`·`r1130_f2`·`r1130_f3`·`r1130_f8`·`r1130_f1`, (c) `r1130_f5_k_sweep` | (a) launch 1459 → 0.8/토큰, 동기화 0, step 234 → 41 ms (b) 검증 B=64 4.48 → 0.49 ms, DRAM 3575 → 371 MiB, 추가 메모리 0.96 GiB → 0 (c) 최적 K=2, graph B=1 97 → 148 tok/s |
-| 4 | 베이스라인과 전체 decoding 개선율 | `r1130_f7_e2e_time` 또는 `r1130_f9_ablation_e2e`(같은 job, 최종) | 128토큰: HF 공식 대비 B=1 약 3.5–3.8배(같은 job 3.48배, X5 3.76배), 기준 loop 대비 B=64 1.9–2.0배. HF 공식은 batch 1만 지원 |
-| 5 | ablation: 방법별 단독·조합, 파트별 개선 | `r1130_f9_ablation_e2e`, `r1130_f10_ablation_parts`, (보조) `r1130_f6_ladder` | 단독(B=1/B=64, 기준 loop 대비): S4 0.98/0.99, Graph 3.61/1.26, K=2 1.64/1.78 → 셋 모두 5.88/1.90. 파트: Graph는 GPU 대기 제거(B=1 45 → 12 ms/token), K=2는 draft 계산 감소, S4는 검증 파트 약 10배 감소(전체 1–5%). PROGRESS §5.11 |
+| 4 | 베이스라인과 전체 decoding 개선율 (n=10, 평균 ± 표준편차) | `r1130_f7_e2e_time`, 일관성은 `r1130_f12_e2e_consistency` | 128토큰: HF 공식 3.65 ± 0.32 s → 세 방법 1.01 ± 0.07 s = **3.6 ± 0.4배**(10/10 세션 3.3배 이상), B=64 기준 loop 대비 **2.0 ± 0.2배**(최소 1.79). 편차 CV: 우리 7%(B=1)·2%(B=64), HF 9%. HF 공식은 batch 1만 지원 |
+| 5 | ablation: 방법별 단독·조합, 파트별 개선 (n=10) | `r1130_f9_ablation_e2e`(평균 ± 표준편차), `r1130_f11_ablation_consistency`(세션 분포), `r1130_f10_ablation_parts`, (보조) `r1130_f6_ladder` | 단독(평균 시간 비, B=1/B=64, 기준 loop 대비): S4 1.05/1.04, Graph 3.77/1.36, K=2 1.77/1.94 → 셋 모두 6.52/2.04. 파트(토큰당): Graph는 GPU 대기 제거(B=1 51 → 13 ms), K=2는 draft 계산 감소, S4는 검증 10배 감소 → step −1.6–2.6%(B=64, 반복 표준편차의 5–10배; 전체 시간에서는 세션 편차에 묻힘). PROGRESS §5.11–5.12 |
 
 ## 0.5 발표의 뼈대: 기존 프레임워크가 못하는 점 → 우리가 고친 점 → 테스트 (11/30 추가)
 
@@ -48,7 +48,7 @@
 | G2 | **FlashInfer** `chain_speculative_sampling` (0.7.2.post1) | (a) 요청 하나에 block 하나(grid=[B]) → B=1이면 SM 82개 중 1개만 일함. (b) 확률 입력만 받아 softmax를 밖에서 해야 함 | (코드) `sampling.cuh` ChainSpeculativeSampling. (측정) B=1: 읽는 양 2 MiB 이하인데 66 µs | (a) Split-Lazy: G = SM 수 기준 자동 분할. (b) Logits-Fused(S4): logits에서 바로 online softmax, FP32 확률 텐서 없음 | E2·E3, B=1–64 | (a) ncu(X2): FlashInfer B=1 grid 1·SM 활성 1.2%·96 µs ↔ S3 grid 128·SM 활성 49.9%·10.5 µs. (b) 아래 G3 |
 | G3 | **softmax + 기존 sampler** (vLLM·FlashInfer 공통 사용 방식) | 검증 시간의 대부분이 sampling이 아니라 확률 텐서 생성. FP32 q·p 텐서가 메모리도 차지 | (측정) softmax가 검증 시간의 64%(B=1) → 96%(B=64). 7B·B=64·K=8에서 softmax 기반 두 전략은 OOM, S4만 실행 | S4 Logits-Fused | E1 분해, E3, E5(메모리 관찰) | 실제 workload geomean B=1 4.4배, B=64 9.7배. ncu(X2): DRAM 읽기 2315 → 369 MiB, 쓰기 1259 → 2 MiB. 메모리(X3): B=64·K=8 검증 단계 추가 965 MiB → 0 MiB |
 | G4 | **FlashInfer**의 n-gram(결정적) draft 처리 | draft 확률 텐서가 필요해, q가 one-hot이어도 [B,K,V] 텐서를 만들어 넘겨야 함 | (코드) API가 `draft_probs` 필수. (측정) n-gram workload에서 dense 경로 S3도 B=64 1.07배뿐 | one-hot 전용 경로: draft 행을 읽지 않음(S1–S4 모두) | E3 n-gram workload 3개, J2 | 커널: S3 one-hot B=64 7.7–8.0배, S4 one-hot 10.5–10.8배. step(J2·J3): S4 one-hot 3.5% 단축(B=64 K=8). 메모리: one-hot FlashInfer도 965 MiB, S4 one-hot 0 MiB |
-| G5 | **HF transformers** assisted generation (5.23.0, 연구에서 가장 많이 쓰는 기준) | (a) batch 1만 지원. (b) 매 step 수락 개수를 CPU로 읽는 분기(`if n_matches < gamma`)가 있어 GPU–CPU 동기화. (c) q·p 전체 softmax. (d) eager 실행이라 kernel 수천 개를 CPU가 하나씩 launch | (코드) `generation/utils.py:4030` "assisted generate is only supported for batch_size = 1", `_speculative_sampling`. (측정) 같은 구조의 HF loop: B=1 wall 약 235 ms 중 GPU 45 ms, step당 kernel 약 11,000개 | 직접 만든 loop: (a) 요청마다 수락 길이가 달라도 되는 batch 처리(거부 칸 mask). (b) 수락 길이·다음 입력·mask를 GPU 안에서 갱신(동기화 0). (c) S4. (d) step 전체를 CUDA Graph 하나로 | E4, E5, J1. fp32에서 cache 없는 전체 forward와 logits 일치 | X1: B=2 → `ValueError`(batch 1만). 토큰당 kernel launch 1459 → 0.8, `.item()` 동기화 6.6 → 0. tokens/s HF 33.3 → graph K=8 88.6(2.66배). 전체 시간 128토큰(X5): HF 3.84 s → graph K=2 1.00 s(3.76배). B=64 지원(우리 dynamic 대비 전체 시간 1.96배) |
+| G5 | **HF transformers** assisted generation (5.23.0, 연구에서 가장 많이 쓰는 기준) | (a) batch 1만 지원. (b) 매 step 수락 개수를 CPU로 읽는 분기(`if n_matches < gamma`)가 있어 GPU–CPU 동기화. (c) q·p 전체 softmax. (d) eager 실행이라 kernel 수천 개를 CPU가 하나씩 launch | (코드) `generation/utils.py:4030` "assisted generate is only supported for batch_size = 1", `_speculative_sampling`. (측정) 같은 구조의 HF loop: B=1 wall 약 235 ms 중 GPU 45 ms, step당 kernel 약 11,000개 | 직접 만든 loop: (a) 요청마다 수락 길이가 달라도 되는 batch 처리(거부 칸 mask). (b) 수락 길이·다음 입력·mask를 GPU 안에서 갱신(동기화 0). (c) S4. (d) step 전체를 CUDA Graph 하나로 | E4, E5, J1. fp32에서 cache 없는 전체 forward와 logits 일치 | X1: B=2 → `ValueError`(batch 1만). 토큰당 kernel launch 1459 → 0.8, `.item()` 동기화 6.6 → 0. tokens/s HF 33.3 → graph K=8 88.6(2.66배). 전체 시간 128토큰(X5, n=10): HF 3.65 ± 0.32 s → graph K=2 S4 1.01 ± 0.07 s(3.6 ± 0.4배, 10/10 세션 3.3배 이상). B=64 지원(우리 dynamic 대비 전체 시간 2.04 ± 0.18배) |
 | G6 | **HF transformers** 기본 cache·attention | `DynamicCache`가 토큰을 붙일 때마다 cache 전체를 복사. mask가 있는 2토큰 이상 forward에서 KV head를 복사(GQA) | (측정) profile: cat 9.8 ms, KV head 복사 추정 10.2 ms (B=64) | StaticCache(고정 크기, GPU 텐서 쓰기 위치) | E5 static vs dynamic | 복사는 사라짐. 대신 attention이 최대 길이를 읽어 static만으로는 0.94–1.08배 → 향후 과제(rollback) |
 | G7 | 고정 K 설정 (vLLM·HF 모두 사용자가 K 지정) | K=8이면 draft 후보의 약 61%가 버려짐 | (측정) 평균 수락 2.8–2.9개 | 수락률 모델로 최적 K 예측·선택 | J1 | J1: 최적 K=2 (1.5B, 모든 B). K=8 대비 graph tokens/s B=1 1.53배, B=64 1.44배. 수락률 모델 예측(1.36개)과 실측(1.31–1.40개) 일치 |
 
@@ -201,8 +201,12 @@
 | r1130_f4_step_breakdown | HF 구조 loop의 step 분해: 검증은 얇고 GPU 대부분 대기 | S12 (G5) |
 | r1130_f5_k_sweep | K별 처리량(dynamic vs graph), 최적 K=2 | G7 |
 | r1130_f6_ladder | 누적 배율 L0→L3 (B=1 8.0배, B=64 2.67배, 95% CI) | 결론 직전 |
-| r1130_f7_e2e_time | 요청당 128토큰 전체 시간: HF 공식 3.84 s → 1.00 s (3.76배) | 결론 (G5) |
+| r1130_f7_e2e_time | 요청당 128토큰 전체 시간(n=10 평균 ± 표준편차): HF 공식 3.65 s → 1.01 s (3.6 ± 0.4배) | 결론 (G5) |
 | r1130_f8_memory | 검증 단계 추가 메모리: softmax 방식 vs S4 0 GiB | G3 |
+| r1130_f9_ablation_e2e | ablation 8구성 + HF, n=10 평균 ± 표준편차, 기준 loop 대비 배율 | 5단계 |
+| r1130_f10_ablation_parts | 파트별 토큰당 시간(draft/target/검증/update/GPU 대기) | 5단계 |
+| r1130_f11_ablation_consistency | ablation 세션 10개 분포(점), CV, 짝 비율 평균 ± 표준편차 | 5단계 (일관성) |
+| r1130_f12_e2e_consistency | 전체 방법(n-gram 포함) 세션 10개 분포, CV | 4단계 (일관성) |
 
 그림 글자는 영어(서버에 한글 글꼴 없음). 색은 엔티티 고정: S4 파랑, S3 주황, S2 청록, S1 노랑, 기준선 회색.
 
