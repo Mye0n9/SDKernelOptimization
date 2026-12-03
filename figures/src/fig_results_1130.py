@@ -615,7 +615,66 @@ def f15_sonic():
          "candidates (ops/multistep.py:215); dropped mass measured on the dumps. Source: " + str(d.relative_to(R.parent)))
 
 
+def f16_wagner():
+    p = glob.glob(str(R / "wagner_compare/*/wagner_compare.csv"))
+    if not p:
+        print("wagner_compare.csv 없음 → F16 건너뜀")
+        return
+    rs = rows(p[0])
+    impls = [("hf _speculative_sampling", "HF\n_speculative_sampling", BASE),
+             ("wagner exact (fp32)", "Wagner'24\nexact (fp32)", "#9b8fd6"),
+             ("softmax+flashinfer", "Softmax +\nFlashInfer", BASE_DARK),
+             ("s4", "S4 Logits-Fused\n(ours)", C["s4"])]
+    lat = {(r["workload"], r["impl"]): r for r in rs if r["timing"].startswith("latency")}
+    fig, (a, b) = plt.subplots(1, 2, figsize=(12, 4.0), gridspec_kw={"wspace": 0.25})
+    w = "sharegpt__model-qwen0.5b-1.5b__T1"
+    x = np.arange(len(impls))
+    parts = [("gpu_softmax_ms", "softmax", "#c9c9c9"), ("gpu_sampling_kernel_ms", "Wagner sampling_kernel", "#9b8fd6"),
+             ("gpu_other_ms", "other kernels", "#7f7f7f")]
+    bottom = np.zeros(len(impls))
+    for key, lab, c in parts:
+        v = np.array([float(lat[(w, k)].get(key) or 0) * 1e3 for k, _, _ in impls])
+        a.bar(x, v, 0.6, bottom=bottom, color=c, label=lab)
+        bottom += v
+    a.bar([x[-1]], [bottom[-1]], 0.6, color=C["s4"])
+    for i, (k, _, _) in enumerate(impls):
+        ms = float(lat[(w, k)]["ms"]) * 1e3
+        a.annotate(f"GPU {bottom[i]:.0f} us\n(latency {ms:.0f})", (i, bottom[i]), xytext=(0, 3), textcoords="offset points",
+                   ha="center", fontsize=7.5)
+    a.set_xticks(x, [l for _, l, _ in impls], fontsize=8)
+    a.set_ylabel("GPU kernel time per call (us)")
+    a.set_ylim(0, bottom.max() * 1.25)
+    a.set_title("ShareGPT, B=1, K=8, V=151,936: GPU time by kernel", fontsize=9.5)
+    a.legend(fontsize=7.5, loc="upper right")
+    names = [("sharegpt__model-qwen0.5b-1.5b__T1", "ShareGPT"), ("humaneval__model-qwen0.5b-1.5b__T1", "HumanEval"),
+             ("gsm8k__model-qwen0.5b-1.5b__T1", "GSM8K")]
+    xs = np.arange(len(names))
+    wd = 0.2
+    for j, (k, lab, c) in enumerate(impls):
+        v = [float(lat[(n, k)]["ms"]) * 1e3 for n, _ in names]
+        bars = b.bar(xs + (j - 1.5) * wd, v, wd, color=c, label=lab.replace("\n", " "))
+        if k == "s4":
+            for i, n in enumerate(names):
+                r = float(lat[(n[0], "wagner exact (fp32)")]["ms"]) / float(lat[(n[0], "s4")]["ms"])
+                b.annotate(f"{r:.0f}x", (bars[i].get_x() + wd / 2, v[i]), xytext=(0, 2), textcoords="offset points",
+                           ha="center", fontsize=7.5, color=C["s4"])
+    b.set_xticks(xs, [l for _, l in names], fontsize=8.5)
+    b.set_ylabel("latency per call, synced (us)")
+    b.set_title("Latency across datasets (blue label: Wagner / S4)", fontsize=9.5)
+    b.legend(fontsize=7.3, loc="upper left", ncol=2)
+    b.set_ylim(0, 1300)
+    fig.suptitle("vs Wagner et al. 2024 (official code, RTX 3090, B=1): S4 is 15-18x faster; Wagner is slower than HF here",
+                 x=0.06, ha="left", fontsize=11, weight="bold", y=1.03)
+    save(fig, "f16_wagner", y=-0.05, note="Wagner github.com/dwgnr/optimized-speculative-sampling @823428f, "
+         "speculative_sampling_fp32.cu built with torch cpp_extension (sm_86, -O3). Its internal cudaDeviceSynchronize/.item() "
+         "prevent CUDA Graph capture and it supports B=1 only, so all impls are timed per call with sync (median of 300) and "
+         "GPU time from the torch profiler. fp32 logits inputs for Wagner/HF (conversion not timed). Mean accepted length "
+         "is statistically equal (e.g. ShareGPT 2.905 vs 2.896, SE 0.062). Source: " + str(Path(p[0]).relative_to(R.parent)))
+
+
+
 if __name__ == "__main__":
+    f16_wagner()
     f13_datasets()
     f14_kselect()
     f15_sonic()

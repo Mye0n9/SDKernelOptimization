@@ -387,6 +387,29 @@ target 상위 128개 밖 draft 토큰은 항상 거부되는 것으로 추정; �
 - 해석: **우리 설정(순수 T=1, 전체 vocab exact)에서, 3090 기준으로 S4가 Sonic보다 2.4–4.6배 빠르고(노이즈 포함) exact.**
   Sonic은 top-k/top-p·penalty·grammar까지 하는 범용 파이프라인이고 B200·Hopper용으로 튜닝됨 → "Sonic보다 일반적으로 빠르다"고는 말하지 않음.
 
+### 5.15 Wagner et al. 2024 (arXiv 2406.11016) 공식 코드와 비교 (12/04, job 944695, b27)
+코드: github.com/dwgnr/optimized-speculative-sampling @823428f, `speculative_sampling_fp32.cu`(exact 경로)를 그대로 빌드(torch cpp_extension, sm_86, -O3).
+`bench/wagner_compare.py`, 결과 `results/wagner_compare/b27/wagner_compare.csv`, 그림 `r1130_f16_wagner`. 이전 표의 "Wagner 대비"는 softmax+S1 대리값이었고 이것이 실측.
+- 조건: B=1, K=8, V=151936, T=1, 같은 logits dump 3종(요청 64개 순환). Wagner·HF는 fp32 logits 입력(변환은 측정 밖).
+  Wagner는 내부에 cudaDeviceSynchronize·`.item()`이 있어 CUDA Graph 불가 → 모두 호출마다 동기화한 지연(median, 300회)과 profiler GPU 시간으로 잼.
+  기준선으로 Wagner 논문이 비교한 HF `_speculative_sampling`(transformers)도 같은 조건으로 잼.
+
+**ShareGPT, µs/호출** (HumanEval·GSM8K도 ±10% 안에서 같음)
+
+| 구현 | 지연(호출당 동기화) | GPU kernel 시간 | 내역 |
+|---|---|---|---|
+| HF `_speculative_sampling` | 707 | 181 | softmax 102 + 나머지 78 |
+| **Wagner exact (fp32)** | 866 | 510 | softmax 104 + sampling_kernel 325 + 나머지 81 |
+| softmax+FlashInfer | 210 | 167 | softmax 96 + 나머지 71 |
+| **S4** | **56** | **30** | 커널 1개 (graph replay 33) |
+
+- S4 vs Wagner: 지연 **15–18배**, GPU 시간 **17–19배**(3개 데이터셋). 대리값(4.9배)보다 훨씬 큼.
+- **Wagner는 3090·V=152k에서 HF보다 느림**(GPU 2.8배, 지연 1.2–1.4배). 원인 추정: (batch, 위치)당 block 1개라 B=1·K=8이면 block 8개로 SM 82개 중 8개만 씀,
+  모든 위치의 p/q·잔차를 [K,V]에 eager로 씀. 반면 HF는 후보 토큰만 gather하고 잔차를 거부 위치 하나에서만 계산. 논문(A100, 다른 모델·vocab, 6–13% 개선)과
+  조건이 달라 "논문 결과가 틀렸다"가 아니라 "우리 조건에서는 재현 안 됨"으로만 말함.
+- 수락 길이(요청 64 × 32회, 평균 ± SE): ShareGPT Wagner 2.905±0.062 vs S4 2.896±0.062, HumanEval 4.114±0.069 vs 3.981±0.069, GSM8K 4.576±0.069 vs 4.526±0.069
+  → 모두 비대응 SE 기준 1.4σ 이내(둘 다 exact라 기대값 같음). 같은 요청이라 대응 검정이 더 엄격하지만 표본별 값을 저장하지 않아 안 함.
+
 ## 6. 남은 작업
 
 | 우선 | 작업 | 메모 |
