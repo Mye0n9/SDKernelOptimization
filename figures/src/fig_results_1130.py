@@ -42,6 +42,24 @@ def rows(path):
         return list(csv.DictReader(f))
 
 
+def pick(stem):
+    """n회 반복본(_n10)이 있으면 그것을, 없으면 기존 파일."""
+    p = glob.glob(str(R / f"framework_gaps/*/{stem}_n10.csv")) or glob.glob(str(R / f"framework_gaps/*/{stem}.csv"))
+    return p[0] if p else None
+
+
+def pick_summary(stem):
+    p = glob.glob(str(R / f"framework_gaps/*/{stem}_n10_summary.csv")) or glob.glob(str(R / f"framework_gaps/*/{stem}_summary.csv"))
+    return p[0] if p else None
+
+
+def mean_or_median(r):
+    """(wall, wall std, 배율, 배율 std): n회본은 평균 ± 표준편차, 기존본은 median."""
+    if "wall_mean_s" in r:
+        return float(r["wall_mean_s"]), float(r["wall_std_s"]), float(r["x_mean"]), float(r["x_std"])
+    return float(r["wall_s"]), float("nan"), float(r["x_vs_base"]), float("nan")
+
+
 def save(fig, name, note, y=-0.02):
     import textwrap
     fig.text(0.0, y, "\n".join(textwrap.wrap(note.strip(), 120)), fontsize=7.5, color=TEXT2, ha="left", va="top")
@@ -242,7 +260,8 @@ def f6_ladder():
 
 # ----------------------------------------------------------------------------- F7 전체 decoding 시간
 def f7_e2e():
-    d = {(int(r["B"]), r["label"]): r for r in rows(glob.glob(str(R / "framework_gaps/*/x5_e2e_summary.csv"))[0])}
+    src = pick_summary("x5_e2e")
+    d = {(int(r["B"]), r["label"]): r for r in rows(src)}
     fig, axs = plt.subplots(1, 2, figsize=(9.6, 3.6), gridspec_kw={"wspace": 0.3, "width_ratios": [4, 3]})
     sets = {1: [("HF", "HF assisted\ngenerate (K=8)", BASE), ("dyn-K8-FI", "our HF-style\nloop (K=8)", BASE),
                 ("graph-K8-S4", "graph + S4\n(K=8)", C["s4"]), ("graph-K2-S4", "graph + S4\n(K=2)", C["s4"])],
@@ -250,19 +269,25 @@ def f7_e2e():
                  ("graph-K2-S4", "graph + S4\n(K=2)", C["s4"])]}
     for ax, B in zip(axs, [1, 64]):
         items = sets[B]
-        y = [float(d[(B, k)]["wall_s"]) for k, _, _ in items]
-        xs = [float(d[(B, k)]["x_vs_base"]) for k, _, _ in items]  # 같은 세션 기준 대비 배율의 median
+        st = [mean_or_median(d[(B, k)]) for k, _, _ in items]
+        y, ye = [a[0] for a in st], [a[1] for a in st]
         bars = ax.bar(range(len(items)), y, color=[c for *_, c in items], width=0.6)
+        if not np.isnan(ye).all():
+            ax.errorbar(range(len(items)), y, yerr=ye, fmt="none", color=TEXT, capsize=4, lw=1.1)
         for i, br in enumerate(bars):
-            ax.annotate(f"{y[i]:.2f} s\n{xs[i]:.2f}x", (br.get_x() + br.get_width() / 2, y[i]), xytext=(0, 3),
+            w, we, x, xe = st[i]
+            txt = f"{w:.2f} s\n{x:.2f}x" if np.isnan(we) else f"{w:.2f}±{we:.2f} s\n" + ("base" if xe == 0 else f"{x:.2f}±{xe:.2f}x")
+            ax.annotate(txt, (br.get_x() + br.get_width() / 2, w + (0 if np.isnan(we) else we)), xytext=(0, 3),
                         textcoords="offset points", ha="center", fontsize=8, color=TEXT)
         ax.set_xticks(range(len(items)), [l for _, l, _ in items], fontsize=8)
         ax.set_ylabel("time for 128 new tokens (s)")
         ax.set_ylim(0, max(y) * 1.28)
         ax.set_title(f"B={B}" + ("  (HF supports batch 1 only)" if B == 64 else ""))
     fig.suptitle("End-to-end decoding time per request (prefill included)", x=0.06, ha="left", fontsize=11, weight="bold", y=1.03)
-    save(fig, "f7_e2e_time", "Qwen2.5 0.5B -> 1.5B, T=1, 5 sessions, median. Graph capture excluded (one-time setup). "
-         "Source: results/framework_gaps/b14/x5_e2e_summary.csv")
+    n = d[(1, "HF")]["sessions"]
+    save(fig, "f7_e2e_time", f"Qwen2.5 0.5B -> 1.5B, T=1, {n} sessions (different prompts each), mean ± std; ratio = per-session "
+         "ratio vs B=1: HF assisted generate, B=64: our HF-style loop, mean ± std. Graph capture excluded (one-time setup). "
+         f"Source: {Path(src).relative_to(R.parent)}")
 
 
 # ----------------------------------------------------------------------------- F8 메모리
@@ -308,44 +333,51 @@ def _abl_color(label):
 
 
 def f9_ablation_e2e():
-    p = glob.glob(str(R / "framework_gaps/*/x6_ablation_e2e_summary.csv"))
-    if not p:
-        print("x6_ablation_e2e_summary.csv 없음 → F9 건너뜀")
+    src = pick_summary("x6_ablation_e2e")
+    if not src:
+        print("x6_ablation_e2e summary 없음 → F9 건너뜀")
         return
-    d = {(int(r["B"]), r["label"]): r for r in rows(p[0])}
+    d = {(int(r["B"]), r["label"]): r for r in rows(src)}
     fig, axs = plt.subplots(1, 2, figsize=(12, 4.2), gridspec_kw={"wspace": 0.22})
     for ax, B in zip(axs, [1, 64]):
         items = ([("HF", "HF assisted\ngenerate (K=8)")] if (B, "HF") in d else []) + ABL_ORDER
-        y = [float(d[(B, k)]["wall_s"]) for k, _ in items]
-        base = float(d[(B, "dyn-K8-FI")]["wall_s"])
+        st = [mean_or_median(d[(B, k)]) for k, _ in items]
+        y, ye = [a[0] for a in st], [a[1] for a in st]
+        base = y[[k for k, _ in items].index("dyn-K8-FI")]
         cols = [BASE_DARK if k == "HF" else _abl_color(k) for k, _ in items]
         bars = ax.bar(range(len(items)), y, color=cols, width=0.68)
+        if not np.isnan(ye).all():
+            ax.errorbar(range(len(items)), y, yerr=ye, fmt="none", color=TEXT, capsize=3, lw=1)
         for i, br in enumerate(bars):
-            ax.annotate(f"{y[i]:.2f}s\n{base / y[i]:.2f}x", (br.get_x() + br.get_width() / 2, y[i]), xytext=(0, 3),
+            top = y[i] + (0 if np.isnan(ye[i]) else ye[i])
+            ax.annotate(f"{y[i]:.2f}s\n{base / y[i]:.2f}x", (br.get_x() + br.get_width() / 2, top), xytext=(0, 3),
                         textcoords="offset points", ha="center", fontsize=7.5, color=TEXT)
         ax.set_xticks(range(len(items)), [l for _, l in items], fontsize=7.2, rotation=35, ha="right")
-        ax.set_ylim(0, max(y) * 1.25)
+        ax.set_ylim(0, max(a + (0 if np.isnan(e) else e) for a, e in zip(y, ye)) * 1.25)
         ax.set_ylabel("time for 128 new tokens (s)")
-        ax.set_title(f"B={B}" + ("   (HF: batch 1 only)" if B == 64 else "") + "   ratio = vs baseline loop")
+        ax.set_title(f"B={B}" + ("   (HF: batch 1 only)" if B == 64 else "") + "   ratio = mean time vs baseline loop")
     fig.suptitle("Ablation: each method alone and combined (end-to-end, prefill included)", x=0.06, ha="left",
                  fontsize=11, weight="bold", y=1.02)
-    save(fig, "f9_ablation_e2e", y=-0.12, note="Qwen2.5 0.5B -> 1.5B, 128 new tokens per request, 5 sessions (median), same job. "
-         "Color depth = number of methods on (gray: none, light: one, mid: two, blue: all three). Source: results/framework_gaps/*/x6_ablation_e2e_summary.csv")
+    n = d[(1, "HF")]["sessions"]
+    save(fig, "f9_ablation_e2e", y=-0.12, note=f"Qwen2.5 0.5B -> 1.5B, 128 new tokens per request, {n} sessions, same job; "
+         "bar = mean, error bar = std (per-session spread: see f11). "
+         "Color depth = number of methods on (gray: none, light: one, mid: two, blue: all three). Source: " + str(Path(src).relative_to(R.parent)))
 
 
 def f10_ablation_parts():
-    p = glob.glob(str(R / "framework_gaps/*/x6_ablation_parts.csv"))
-    if not p:
-        print("x6_ablation_parts.csv 없음 → F10 건너뜀")
+    src = pick("x6_ablation_parts")
+    if not src:
+        print("x6_ablation_parts 없음 → F10 건너뜀")
         return
-    rs = rows(p[0])
+    rs = rows(src)
     # 토큰당 시간 = step 시간 / (수락 길이 + 1). 수락 길이는 J1(세션 5회·여러 요청)의 (B, K)별 평균을 모든 조합에 공통으로 쓴다
     # (이 profile은 16 step·요청 1개라 B=1에서 조합마다 수락 길이가 1.2–2.6개로 흔들림. 기대값은 조합과 무관)
     accs = {(int(r["B"]), int(r["K"])): float(r["mean_accept_pooled"])
             for r in rows(R / "decode_graph/graph_k_v1_summary.csv") if r["pair"] == "0.5b-1.5b"}
     # B=1의 wall: 같은 job의 전체 시간 측정(세션 5회, prompt 처리 제외, 128토큰)에서 토큰당 시간.
-    # (파트별 측정의 dynamic+S4 B=1 wall은 측정 순서 영향으로 15% 높게 나와 쓰지 않음. J3·전체 시간에서는 FI와 같음)
-    e2e = {r["label"]: r for r in rows(glob.glob(str(R / "framework_gaps/*/x6_ablation_e2e_summary.csv"))[0]) if r["B"] == "1"}
+    # (파트별 측정의 dynamic+S4 K=8 B=1 wall은 n=10에서도 225 vs 180 ms로 재현(std 1 ms) — 이 harness의 측정 순서에서만 생김.
+    #  K=2·B=64·전체 시간 n=10에서는 FI와 같거나 빠름 → S4 자체가 아니라 harness 영향으로 보고 쓰지 않음)
+    e2e = {r["label"]: r for r in rows(pick_summary("x6_ablation_e2e")) if r["B"] == "1"}
     e2e_label = {("dynamic", 8, "softmax+flashinfer"): "dyn-K8-FI", ("dynamic", 8, "s4"): "dyn-K8-S4",
                  ("graph", 8, "softmax+flashinfer"): "graph-K8-FI", ("graph", 8, "s4"): "graph-K8-S4", ("graph", 2, "s4"): "graph-K2-S4"}
     key = {("dynamic", 8, "softmax+flashinfer"): "baseline\nK=8, Softmax+FI", ("dynamic", 8, "s4"): "+ S4",
@@ -362,7 +394,7 @@ def f10_ablation_parts():
             tok = accs[(B, int(r["K"]))] + 1
             if B == 1:
                 er = e2e[e2e_label[k3]]
-                wall_pt = (float(er["wall_s"]) - float(er["prefill_ms"]) / 1e3) / 128 * 1e3
+                wall_pt = (mean_or_median(er)[0] - float(er["prefill_ms"]) / 1e3) / 128 * 1e3
             else:
                 wall_pt = float(r["wall_step_ms"]) / tok
             kern_pt = sum(float(r[k]) for k, *_ in parts_[:4]) / tok
@@ -382,11 +414,76 @@ def f10_ablation_parts():
     fig.suptitle("Where each method saves time (per generated token)", x=0.06, ha="left", fontsize=11, weight="bold", y=1.02)
     save(fig, "f10_ablation_parts", y=-0.06, note="Qwen2.5 0.5B -> 1.5B. Segments = GPU kernel time per phase (profiler, graph configs profiled "
          "without the graph, same kernels), divided by tokens per step (accepted + 1, mean acceptance per (B, K) from the K sweep). "
-         "Idle = wall - kernel sum (clipped at 0); wall per token: B=1 from the 5-session end-to-end run (prefill excluded), "
-         "B=64 from the profiling run (median of 3x16 steps; the end-to-end B=64 time also includes waiting for the slowest request). "
-         "Source: results/framework_gaps/*/x6_ablation_parts.csv")
+         "Idle = wall - kernel sum (clipped at 0); wall per token: B=1 from the 10-session end-to-end run (mean, prefill excluded), "
+         "B=64 from the profiling run (median of 10x16 steps, std < 1%; the end-to-end B=64 time also includes waiting for the slowest "
+         "request). Source: " + str(Path(src).relative_to(R.parent)))
+
+
+# ----------------------------------------------------------------------------- F11·F12 n회 반복: 평균 ± 표준편차 (일관성)
+def _consistency(src, name, title, order, note):
+    p = glob.glob(str(R / f"framework_gaps/*/{src}.csv"))
+    if not p:
+        print(f"{src}.csv 없음 → {name} 건너뜀")
+        return
+    det = rows(p[0])
+    summ = {(int(r["B"]), r["label"]): r for r in rows(p[0].replace(".csv", "_summary.csv"))}
+    fig, axs = plt.subplots(1, 2, figsize=(13.5, 4.6), gridspec_kw={"wspace": 0.16})
+    for ax, B in zip(axs, [1, 64]):
+        items = [(k, l) for k, l in order(B) if (B, k) in summ]
+        base_label = "HF" if (B, "HF") in summ else "dyn-K8-FI"  # B=1: HF 공식(편차 작음), B=64: 기준 loop
+        base = summ[(B, base_label)]
+        for i, (k, _) in enumerate(items):
+            w = np.array([float(r["wall_s"]) for r in det if int(r["B"]) == B and r["label"] == k])
+            sm = summ[(B, k)]
+            col = BASE_DARK if k == "HF" else ("#9b8fd6" if k.startswith("ngram") else _abl_color(k))
+            ax.bar(i, w.mean(), color=col, width=0.66, alpha=0.9)
+            ax.errorbar(i, w.mean(), yerr=w.std(ddof=1), color=TEXT, capsize=4, lw=1.2, zorder=3)
+            jit = (np.random.default_rng(i).random(len(w)) - 0.5) * 0.36
+            ax.scatter(i + jit, w, s=9, color=TEXT, alpha=0.55, zorder=4, linewidths=0)
+            # 배율: 같은 세션(같은 prompt)의 기준 loop 대비 → 세션별 비율의 평균 ± 표준편차
+            xb = np.array([float(b["wall_s"]) / float(r["wall_s"]) for r in det if int(r["B"]) == B and r["label"] == k
+                           for b in det if int(b["B"]) == B and b["label"] == base_label and b["session"] == r["session"]])
+            top = max(w.max(), w.mean() + w.std(ddof=1))
+            ax.annotate(f"{w.mean():.2f}±{w.std(ddof=1):.2f}s", (i, top), xytext=(0, 16), textcoords="offset points",
+                        ha="center", fontsize=6.6, color=TEXT)
+            ax.annotate(f"CV {100 * w.std(ddof=1) / w.mean():.0f}%", (i, top), xytext=(0, 8), textcoords="offset points",
+                        ha="center", fontsize=6.2, color=TEXT2)
+            ax.annotate("base" if k == base_label else f"{xb.mean():.2f}±{xb.std(ddof=1):.2f}x", (i, top), xytext=(0, 26),
+                        textcoords="offset points", ha="center", fontsize=6.8, color=C["s4"], weight="bold")
+        ax.set_xticks(range(len(items)), [l for _, l in items], fontsize=7.2, rotation=35, ha="right")
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.3)
+        ax.set_ylabel("time for 128 new tokens (s)")
+        ax.set_title(f"B={B}  (n={base['sessions']} sessions, blue ratio vs "
+                     + ("HF assisted generate)" if base_label == "HF" else "baseline loop; HF is batch 1 only)"), fontsize=9.5)
+    fig.suptitle(title, x=0.06, ha="left", fontsize=11, weight="bold", y=1.02)
+    save(fig, name, y=-0.13, note=note + f" Source: {Path(p[0]).relative_to(R.parent)}")
+
+
+def f11_ablation_consistency():
+    _consistency("x6_ablation_e2e_n10", "f11_ablation_consistency",
+                 "Ablation over 10 sessions: mean ± std (end-to-end, prefill included)",
+                 lambda B: ([("HF", "HF assisted\ngenerate (K=8)")] if B == 1 else []) + ABL_ORDER,
+                 "Qwen2.5 0.5B -> 1.5B, 128 new tokens per request. Each session uses different prompts (B=1: 1 prompt, B=64: 64) "
+                 "and runs every configuration in random order. Bar = mean, error bar = sample std, dots = sessions. "
+                 "CV = std / mean. Blue ratio = per-session wall(reference) / wall(config), mean ± std (B=1: HF, B=64: baseline loop).")
+
+
+def f12_e2e_consistency():
+    def order(B):
+        labs = {r["label"] for r in rows(pick_summary("x5_e2e")) if int(r["B"]) == B}
+        kn = next((l.split("-")[1] for l in labs if l.startswith("ngram")), "K4")
+        o = [("HF", "HF assisted\ngenerate (K=8)"), ("dyn-K8-FI", "baseline loop\nK=8, Softmax+FI"),
+             ("graph-K8-S4", "Graph + S4\n(K=8)"), ("graph-K2-FI", "Graph + K=2\n(Softmax+FI)"),
+             ("graph-K2-S4", "all three\n(Graph + S4 + K=2)"),
+             (f"ngram-{kn}-FI", f"n-gram draft\nGraph, {kn}, FI"), (f"ngram-{kn}-S4", f"n-gram draft\nGraph, {kn}, S4")]
+        return [x for x in o if x[0] in labs]
+    _consistency("x5_e2e_n10", "f12_e2e_consistency", "Full methods over 10 sessions: mean ± std (end-to-end, prefill included)",
+                 order, "Qwen2.5 0.5B -> 1.5B (n-gram: prompt lookup draft, no draft model), 128 new tokens per request. "
+                 "Bar = mean, error bar = sample std, dots = sessions. CV = std / mean. Blue ratio = per-session wall(reference) / wall(config), mean ± std (B=1: HF, B=64: baseline loop).")
 
 
 if __name__ == "__main__":
     f9_ablation_e2e()
     f10_ablation_parts()
+    f11_ablation_consistency()
+    f12_e2e_consistency()
