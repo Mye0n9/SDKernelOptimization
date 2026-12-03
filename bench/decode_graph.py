@@ -402,10 +402,14 @@ def run_static(dec: StaticDecoder, prompt, steps, seed, use_graph: bool, key=Non
 
 
 # ----------------------------------------------------------------------------- 입력
-def load_prompts(tok, n: int) -> torch.Tensor:
+def load_prompts(tok, n: int, dataset: str = "sharegpt") -> torch.Tensor:
     """decode_e2e.load_prompts와 같은 프롬프트(ShareGPT, 마지막 PROMPT_LEN 토큰). 조건을 만족하는 프롬프트가 n개보다 적으면
     순환해서 채운다(J3: B=64 × 세션 10 = 640개 필요). 순환 여부는 출력으로 남긴다."""
-    from bench.spec_workloads import prompts
+    from bench.spec_workloads import fewshot_token_prompts, prompts
+    if dataset != "sharegpt":  # HumanEval·GSM8K: few-shot으로 길이를 맞춤
+        out, distinct = fewshot_token_prompts(dataset, n, tok, E.PROMPT_LEN)
+        print(f"프롬프트 {dataset}: {n}개 중 서로 다른 것 {distinct}개", flush=True)
+        return torch.tensor(out, dtype=torch.long)
     out = []
     for text in prompts("sharegpt", 20000):
         ids = tok(text).input_ids

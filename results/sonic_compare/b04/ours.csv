@@ -1,0 +1,69 @@
+impl,workload,kind,B,strategy,ms,mean_accept,extra,host,gpu
+stats,sharegpt__model-qwen0.5b-1.5b__T1,dense,0,trunc_mass_top128,nan,nan,mean=0.04207;p50=0.004164;p99=0.5859;max=0.7143;frac>1e-3=0.639;frac>1e-2=0.385,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__model-qwen0.5b-1.5b__T1,dense,1,softmax+flashinfer,0.18380800485610962,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__model-qwen0.5b-1.5b__T1,dense,1,s4,0.03261440098285675,0.078125,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__model-qwen0.5b-1.5b__T1,dense,1,flashinfer(prob input),0.04454399943351746,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__model-qwen0.5b-1.5b__T1,dense,1,s3(prob input),0.005551199987530708,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__model-qwen0.5b-1.5b__T1,dense,4,softmax+flashinfer,0.33341280221939085,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__model-qwen0.5b-1.5b__T1,dense,4,s4,0.054527997970581055,2.203125,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__model-qwen0.5b-1.5b__T1,dense,4,flashinfer(prob input),0.051609599590301515,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__model-qwen0.5b-1.5b__T1,dense,4,s3(prob input),0.007577600330114365,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__model-qwen0.5b-1.5b__T1,dense,16,softmax+flashinfer,1.144371223449707,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__model-qwen0.5b-1.5b__T1,dense,16,s4,0.13278719782829285,2.4580078125,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__model-qwen0.5b-1.5b__T1,dense,16,flashinfer(prob input),0.06020479798316956,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__model-qwen0.5b-1.5b__T1,dense,16,s3(prob input),0.0311039999127388,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__model-qwen0.5b-1.5b__T1,dense,64,softmax+flashinfer,4.436528015136719,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__model-qwen0.5b-1.5b__T1,dense,64,s4,0.4472832202911377,2.9111328125,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__model-qwen0.5b-1.5b__T1,dense,64,flashinfer(prob input),0.12380160093307495,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__model-qwen0.5b-1.5b__T1,dense,64,s3(prob input),0.09420720040798188,nan,,b04,NVIDIA GeForce RTX 3090
+stats,humaneval__model-qwen0.5b-1.5b__T1,dense,0,trunc_mass_top128,nan,nan,mean=0.02167;p50=0.0009626;p99=0.2837;max=0.4643;frac>1e-3=0.495;frac>1e-2=0.271,b04,NVIDIA GeForce RTX 3090
+ours,humaneval__model-qwen0.5b-1.5b__T1,dense,1,softmax+flashinfer,0.15641599893569946,nan,,b04,NVIDIA GeForce RTX 3090
+ours,humaneval__model-qwen0.5b-1.5b__T1,dense,1,s4,0.02114560008049011,7.921875,,b04,NVIDIA GeForce RTX 3090
+ours,humaneval__model-qwen0.5b-1.5b__T1,dense,1,flashinfer(prob input),0.03499120026826859,nan,,b04,NVIDIA GeForce RTX 3090
+ours,humaneval__model-qwen0.5b-1.5b__T1,dense,1,s3(prob input),0.005324799939990044,nan,,b04,NVIDIA GeForce RTX 3090
+ours,humaneval__model-qwen0.5b-1.5b__T1,dense,4,softmax+flashinfer,0.32665600776672366,nan,,b04,NVIDIA GeForce RTX 3090
+ours,humaneval__model-qwen0.5b-1.5b__T1,dense,4,s4,0.05012480020523071,4.91796875,,b04,NVIDIA GeForce RTX 3090
+ours,humaneval__model-qwen0.5b-1.5b__T1,dense,4,flashinfer(prob input),0.04469760060310364,nan,,b04,NVIDIA GeForce RTX 3090
+ours,humaneval__model-qwen0.5b-1.5b__T1,dense,4,s3(prob input),0.006809599697589874,nan,,b04,NVIDIA GeForce RTX 3090
+ours,humaneval__model-qwen0.5b-1.5b__T1,dense,16,softmax+flashinfer,1.1532032012939453,nan,,b04,NVIDIA GeForce RTX 3090
+ours,humaneval__model-qwen0.5b-1.5b__T1,dense,16,s4,0.13916159868240358,3.9873046875,,b04,NVIDIA GeForce RTX 3090
+ours,humaneval__model-qwen0.5b-1.5b__T1,dense,16,flashinfer(prob input),0.06783999800682068,nan,,b04,NVIDIA GeForce RTX 3090
+ours,humaneval__model-qwen0.5b-1.5b__T1,dense,16,s3(prob input),0.030050399899482726,nan,,b04,NVIDIA GeForce RTX 3090
+ours,humaneval__model-qwen0.5b-1.5b__T1,dense,64,softmax+flashinfer,4.422195053100586,nan,,b04,NVIDIA GeForce RTX 3090
+ours,humaneval__model-qwen0.5b-1.5b__T1,dense,64,s4,0.4340728044509888,3.9892578125,,b04,NVIDIA GeForce RTX 3090
+ours,humaneval__model-qwen0.5b-1.5b__T1,dense,64,flashinfer(prob input),0.10572799444198608,nan,,b04,NVIDIA GeForce RTX 3090
+ours,humaneval__model-qwen0.5b-1.5b__T1,dense,64,s3(prob input),0.08678079843521118,nan,,b04,NVIDIA GeForce RTX 3090
+stats,gsm8k__model-qwen0.5b-1.5b__T1,dense,0,trunc_mass_top128,nan,nan,mean=0.002257;p50=0.0001764;p99=0.0272;max=0.08454;frac>1e-3=0.306;frac>1e-2=0.049,b04,NVIDIA GeForce RTX 3090
+ours,gsm8k__model-qwen0.5b-1.5b__T1,dense,1,softmax+flashinfer,0.1643775999546051,nan,,b04,NVIDIA GeForce RTX 3090
+ours,gsm8k__model-qwen0.5b-1.5b__T1,dense,1,s4,0.028262400627136232,3.203125,,b04,NVIDIA GeForce RTX 3090
+ours,gsm8k__model-qwen0.5b-1.5b__T1,dense,1,flashinfer(prob input),0.0449535995721817,nan,,b04,NVIDIA GeForce RTX 3090
+ours,gsm8k__model-qwen0.5b-1.5b__T1,dense,1,s3(prob input),0.005734400078654289,nan,,b04,NVIDIA GeForce RTX 3090
+ours,gsm8k__model-qwen0.5b-1.5b__T1,dense,4,softmax+flashinfer,0.32919039726257326,nan,,b04,NVIDIA GeForce RTX 3090
+ours,gsm8k__model-qwen0.5b-1.5b__T1,dense,4,s4,0.04223999977111816,5.625,,b04,NVIDIA GeForce RTX 3090
+ours,gsm8k__model-qwen0.5b-1.5b__T1,dense,4,flashinfer(prob input),0.04746240079402923,nan,,b04,NVIDIA GeForce RTX 3090
+ours,gsm8k__model-qwen0.5b-1.5b__T1,dense,4,s3(prob input),0.006553599983453751,nan,,b04,NVIDIA GeForce RTX 3090
+ours,gsm8k__model-qwen0.5b-1.5b__T1,dense,16,softmax+flashinfer,1.1465215682983398,nan,,b04,NVIDIA GeForce RTX 3090
+ours,gsm8k__model-qwen0.5b-1.5b__T1,dense,16,s4,0.12659199833869933,4.521484375,,b04,NVIDIA GeForce RTX 3090
+ours,gsm8k__model-qwen0.5b-1.5b__T1,dense,16,flashinfer(prob input),0.06215680241584778,nan,,b04,NVIDIA GeForce RTX 3090
+ours,gsm8k__model-qwen0.5b-1.5b__T1,dense,16,s3(prob input),0.028518399596214293,nan,,b04,NVIDIA GeForce RTX 3090
+ours,gsm8k__model-qwen0.5b-1.5b__T1,dense,64,softmax+flashinfer,4.425907135009766,nan,,b04,NVIDIA GeForce RTX 3090
+ours,gsm8k__model-qwen0.5b-1.5b__T1,dense,64,s4,0.45168638229370117,4.594482421875,,b04,NVIDIA GeForce RTX 3090
+ours,gsm8k__model-qwen0.5b-1.5b__T1,dense,64,flashinfer(prob input),0.1052672028541565,nan,,b04,NVIDIA GeForce RTX 3090
+ours,gsm8k__model-qwen0.5b-1.5b__T1,dense,64,s3(prob input),0.08227840065956116,nan,,b04,NVIDIA GeForce RTX 3090
+stats,sharegpt__ngram-qwen1.5b__T1,onehot,0,trunc_mass_top128,nan,nan,mean=0.04466;p50=0.01372;p99=0.4808;max=0.6942;frac>1e-3=0.845;frac>1e-2=0.559,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__ngram-qwen1.5b__T1,onehot,1,softmax+flashinfer,0.11571199893951416,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__ngram-qwen1.5b__T1,onehot,1,s4,0.02805759906768799,0.0,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__ngram-qwen1.5b__T1,onehot,1,flashinfer(prob input),0.05007359981536865,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__ngram-qwen1.5b__T1,onehot,1,s3(prob input),0.0054223999381065365,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__ngram-qwen1.5b__T1,onehot,4,softmax+flashinfer,0.25088000297546387,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__ngram-qwen1.5b__T1,onehot,4,s4,0.037529599666595456,0.23828125,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__ngram-qwen1.5b__T1,onehot,4,flashinfer(prob input),0.10639359951019287,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__ngram-qwen1.5b__T1,onehot,4,s3(prob input),0.0065519999712705616,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__ngram-qwen1.5b__T1,onehot,16,softmax+flashinfer,0.7497943878173828,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__ngram-qwen1.5b__T1,onehot,16,s4,0.08058879971504211,0.197265625,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__ngram-qwen1.5b__T1,onehot,16,flashinfer(prob input),0.17464319467544556,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__ngram-qwen1.5b__T1,onehot,16,s3(prob input),0.019148799777030944,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__ngram-qwen1.5b__T1,onehot,64,softmax+flashinfer,2.764441585540771,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__ngram-qwen1.5b__T1,onehot,64,s4,0.25077760219573975,0.138427734375,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__ngram-qwen1.5b__T1,onehot,64,flashinfer(prob input),0.48849840164184566,nan,,b04,NVIDIA GeForce RTX 3090
+ours,sharegpt__ngram-qwen1.5b__T1,onehot,64,s3(prob input),0.05422080159187317,nan,,b04,NVIDIA GeForce RTX 3090

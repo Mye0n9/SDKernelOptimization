@@ -343,6 +343,50 @@ B=64 세 방법 **2.04 ± 0.18배**, n-gram 1.31–1.33 ± 0.12배(가장 느린
 - 파트별 측정의 B=1 dynamic + S4(K=8) wall 이상(225 vs 180 ms/step)은 n=10에서도 재현됨(표준편차 1 ms) → 잡음이 아닌 이 harness 순서의 계통 효과. K=2·B=64·전체 시간 n=10(6.30 vs 6.61 s)에서는 나타나지 않아 S4 자체 문제로 보지 않음. 원인 미확정, 그림의 B=1 wall은 전체 시간 측정 값을 씀.
 - 발표 숫자는 이 절(n=10)로 통일: **HF 대비 3.6배(±0.4, B=1), 기준 loop 대비 2.0배(±0.2, B=64)**. §5.11(5세션 median)의 3.48·1.90배와 X5의 3.76배는 이 범위 안.
 
+### 5.13 데이터셋 일반화: HumanEval·GSM8K (12/03 제출, job 942891·942892, b09, n=10)
+`python -m bench.framework_gaps ablation --dataset {humaneval|gsm8k} --cfgset {ablation|kselect|ngram} --n 10 --suffix _n10`
+→ `results/framework_gaps/b09/data_{humaneval,gsm8k}/x8_*_n10*.csv`. 그림 `r1130_f13_datasets`, `r1130_f14_kselect`.
+- prompt: 두 데이터 모두 문제 하나가 256토큰보다 짧아 **few-shot 예시를 앞에 붙여** 마지막 256토큰을 씀(대상 문제가 항상 끝).
+  GSM8K: train 문제+풀이 → test 질문(641개 모두 다름). HumanEval: 다른 문제 prompt+정답 코드 → 대상 문제(164문제 순환, 641개 중 604개 다름).
+  `bench/spec_workloads.py:fewshot_token_prompts`. 두 job이 같은 노드(b09, GPU는 다름)에서 동시에 돌았음.
+
+| 데이터 | 세 방법, B=1 HF 대비 | 세 방법, B=64 기준 loop 대비 | Graph만 (B=1 / B=64) | K=2만 | S4만 | 최적 K (B=1 / B=64) |
+|---|---|---|---|---|---|---|
+| ShareGPT (§5.12) | 3.62 ± 0.39 | 2.04 ± 0.19 | 3.77 / 1.37 | 1.77 / 1.94 | 1.05 / 1.05 | 2 / 2 |
+| HumanEval | 3.67 ± 0.44 | 1.80 ± 0.12 | 4.07 / 1.39 | 1.50 / 1.74 | 1.07 / 1.07 | 2 / 3 |
+| GSM8K | 3.87 ± 0.58 | 1.92 ± 0.20 | 3.93 / 1.42 | 1.56 / 1.82 | 1.00 / 1.07 | 2 / 3 |
+
+(B=1의 단독 배율은 평균 시간의 비, B=64는 세션별 짝 비율 평균.)
+- **개선율이 데이터와 무관하게 유지됨**: 세 방법 B=1 3.6–3.9배(HF 대비), B=64 1.8–2.0배. 방법별 역할(B=1은 Graph, B=64는 K)도 같음.
+- **K 선택**: code·math는 수락이 높아 B=64 최적이 K=3으로 옮겨가지만 K=2와 차이는 표준편차 안(HumanEval 7.00 ± 0.29 vs 7.15 ± 0.20 s, GSM8K 7.11 ± 0.14 vs 7.22 ± 0.21 s). K=6·8은 모든 데이터에서 확실히 느림 → "K=2–3" 규칙이 데이터에 강건.
+- **n-gram draft**: B=1 HF 대비 HumanEval 3.01 ± 0.31(K=2 S4), GSM8K 3.66 ± 0.61 — 모델 draft보다 약간 낮음. few-shot prompt에서도 모델 draft를 넘지 못함. B=64 1.5–1.6배(가장 느린 요청 기준이라 매 세션 step 수 고정, CV < 1%).
+
+### 5.14 SonicSampler(arXiv 2607.20475) 공식 코드와 비교 (12/03–04, job 943262, b04)
+코드: github.com/tachyontrails/sonic-sampler @cf51dd8 (v1.0.0, Apache-2.0, 제1저자 커밋). `/shared/s3/lab07/myeongseopkim/ext/sonic-sampler`에 고정,
+별도 conda 환경 `/shared/s3/lab07/myeongseopkim/envs/sonic`(Python 3.12, torch 2.9.1, Triton 3.5.1)에 설치. `bench/sonic_compare.py`
+(`sonic` 모드는 그 환경, `ours`·`report`는 specsamp). 결과 `results/sonic_compare/b04/{ours,sonic}.csv`, 그림 `r1130_f15_sonic`.
+- 조건: 같은 logits dump 4종(K=8, V=151936, T=1), 같은 CUDA Graph timer, 같은 노드. 3090(sm_86)은 공식 지원 밖이라 sm90 dispatch 표를 빌리고 PDL을 끔.
+  Sonic 규약대로 draft 확률은 bf16. 노이즈 재생성(step마다 Gumbel [B,K+1,V] bf16 + uniform)은 엔진 몫이라 따로 잼(우리 커널은 난수를 커널 안에서 만듦).
+- 코드에서 확인한 구조: target 확률을 **상위 128개 후보 안에서만 다시 정규화**(`ops/multistep.py:215`) → T=1 전체 vocab 샘플링에서는 exact 아님.
+  거부된 행 하나만 잔차 계산(Lazy 구조는 Sonic에도 있음). draft 확률 [B,γ,V] 입력 필요. 수락 판정 uniform·Gumbel이 bf16.
+
+**ShareGPT, µs/호출** (괄호: S4 대비 배율)
+
+| B | softmax+FlashInfer | **S4** | Sonic 커널만 | Sonic + 노이즈 재생성 | Sonic + draft softmax + 노이즈 |
+|---|---|---|---|---|---|
+| 1 | 184 | **33** | 65 (2.0) | 79 (2.4) | 150 (4.6) |
+| 4 | 333 | **55** | 113 (2.1) | 162 (3.0) | 314 (5.8) |
+| 16 | 1144 | **133** | 371 (2.8) | 551 (4.1) | 1167 (8.8) |
+| 64 | 4437 | **447** | 1334 (3.0) | 2039 (4.6) | 4612 (10.3) |
+
+HumanEval·GSM8K도 같음(Sonic 시간은 데이터와 무관, B=64 약 1340 µs). n-gram(one-hot) B=64: S4 251 vs Sonic 1344 µs(5.4배).
+
+**상위 128개 밖으로 버려지는 target 확률 질량(T=1)**: 평균 ShareGPT 4.2%, HumanEval 2.2%, GSM8K 0.2%, n-gram 4.5%.
+1% 넘게 버려지는 위치 비율 38.5% / 27.1% / 4.9% / 55.9%. 같은 입력 B=64 평균 수락 길이: ShareGPT S4 2.91 vs Sonic 2.76(약 5% 낮음,
+target 상위 128개 밖 draft 토큰은 항상 거부되는 것으로 추정; 유의성 검정은 안 함), HumanEval 3.99 vs 3.95, GSM8K 4.59 vs 4.56.
+- 해석: **우리 설정(순수 T=1, 전체 vocab exact)에서, 3090 기준으로 S4가 Sonic보다 2.4–4.6배 빠르고(노이즈 포함) exact.**
+  Sonic은 top-k/top-p·penalty·grammar까지 하는 범용 파이프라인이고 B200·Hopper용으로 튜닝됨 → "Sonic보다 일반적으로 빠르다"고는 말하지 않음.
+
 ## 6. 남은 작업
 
 | 우선 | 작업 | 메모 |

@@ -36,6 +36,19 @@
 | 4 | 베이스라인과 전체 decoding 개선율 (n=10, 평균 ± 표준편차) | `r1130_f7_e2e_time`, 일관성은 `r1130_f12_e2e_consistency` | 128토큰: HF 공식 3.65 ± 0.32 s → 세 방법 1.01 ± 0.07 s = **3.6 ± 0.4배**(10/10 세션 3.3배 이상), B=64 기준 loop 대비 **2.0 ± 0.2배**(최소 1.79). 편차 CV: 우리 7%(B=1)·2%(B=64), HF 9%. HF 공식은 batch 1만 지원 |
 | 5 | ablation: 방법별 단독·조합, 파트별 개선 (n=10) | `r1130_f9_ablation_e2e`(평균 ± 표준편차), `r1130_f11_ablation_consistency`(세션 분포), `r1130_f10_ablation_parts`, (보조) `r1130_f6_ladder` | 단독(평균 시간 비, B=1/B=64, 기준 loop 대비): S4 1.05/1.04, Graph 3.77/1.36, K=2 1.77/1.94 → 셋 모두 6.52/2.04. 파트(토큰당): Graph는 GPU 대기 제거(B=1 51 → 13 ms), K=2는 draft 계산 감소, S4는 검증 10배 감소 → step −1.6–2.6%(B=64, 반복 표준편차의 5–10배; 전체 시간에서는 세션 편차에 묻힘). PROGRESS §5.11–5.12 |
 
+## 0.45 관련 연구와 우리 위치 (12/03–04 추가, 비교 근거: PROGRESS §5.13–5.14)
+
+| 갈래 | 연구 | 그들이 하는 것 | 우리와의 관계 |
+|---|---|---|---|
+| 검증 커널 | Wagner et al. 2024 (arXiv 2406.11016) | exact 검증을 vocab 타일로 병렬화(확률 입력, 모든 위치), sigmoid 변형은 근사 | 같은 문제. 확률 입력이라 softmax(검증 시간의 75–84%)가 남음 → S4는 exact이면서 확률 텐서 제거. 인용 필수 |
+| 검증 커널 | SonicSampler 2026 (arXiv 2607.20475, Together AI, 코드 공개) | 후처리 전체+검증 융합, top-128 후보 기반, CUDA Graph 호환 | **동시기 연구, 직접 비교함**: 3090에서 S4가 2.4–4.6배 빠름(노이즈 포함), Sonic은 top-128 절단으로 T=1 exact 아님(ShareGPT 평균 4.2% 확률 질량 손실). Lazy 구조는 Sonic에도 있음 → 우리 기여로 주장 안 함 |
+| step 실행 | µSmith (2612.02898), TensorRT-LLM (SPEED-Bench 2604.09557) | serving step 전체를 CUDA Graph 하나로 | 아이디어 자체는 기존. 우리 기여 = HF 연구 경로에 적용·정량화(GPU 81% 대기 → HF 대비 3.6배) |
+| 설정 선택 | SmartSpec (2406.14066), SpecSearch (2611.22296), MineDraft (2603.18016) | K·SD 사용 여부·pipelining을 부하에 맞게 선택 | K 선택은 그들 결과의 적용(인용). 우리 데이터(K=2–3, 3개 데이터셋)는 그들 결론을 뒷받침 |
+| 분석 | Lossless but Not Free (2607.17283) | 소비자 HW(MPS, B=1)에서 SD 해부: 프레임워크 오버헤드 지배 | 같은 결론을 CUDA·HF·batch>1에서 정량화 |
+
+발표용 한 문장: "기존 exact 검증 커널은 확률 텐서가 필요해 시간의 75–84%가 softmax이고, 최신 융합 커널(SonicSampler)은 top-128로 잘라 exact가 아니다.
+S4는 exact를 지키면서 logits에서 바로 검증해 softmax+FlashInfer 대비 5–10배, SonicSampler 대비 2.4–4.6배(3090) 빠르다."
+
 ## 0.5 발표의 뼈대: 기존 프레임워크가 못하는 점 → 우리가 고친 점 → 테스트 (11/30 추가)
 
 발표 전체를 아래 표 한 장으로 묶는다. 1부(S3)에서 왼쪽 두 열(한계와 근거)을 보여 주고, 2–4부의 각 결과 슬라이드가 한 행씩 답한다. 마지막 결론 슬라이드에서 이 표를 결과 열까지 채워 다시 보여 준다.
@@ -207,6 +220,9 @@
 | r1130_f10_ablation_parts | 파트별 토큰당 시간(draft/target/검증/update/GPU 대기) | 5단계 |
 | r1130_f11_ablation_consistency | ablation 세션 10개 분포(점), CV, 짝 비율 평균 ± 표준편차 | 5단계 (일관성) |
 | r1130_f12_e2e_consistency | 전체 방법(n-gram 포함) 세션 10개 분포, CV | 4단계 (일관성) |
+| r1130_f13_datasets | ShareGPT·HumanEval·GSM8K에서 방법별 배율(n=10) — 개선율이 데이터와 무관 | 4·5단계 (일반화) |
+| r1130_f14_kselect | 데이터별 K 2–8 전체 시간: 최적 K=2–3 | 3단계 (c) K 선택 |
+| r1130_f15_sonic | SonicSampler 공식 코드 대비 검증 시간 + top-128 절단으로 버려지는 확률 질량 | 관련 연구 / 3단계 (b) |
 
 그림 글자는 영어(서버에 한글 글꼴 없음). 색은 엔티티 고정: S4 파랑, S3 주황, S2 청록, S1 노랑, 기준선 회색.
 
@@ -233,3 +249,7 @@
 | 합성 입력을 왜 썼나? | 조건을 넓게 훑기 위해. 실제 logits에서 배율이 달라지는 것을 확인해 결론은 실제 입력 기준으로 냈다. |
 | 다른 GPU에서도 되나? | A6000, PRO 6000, 3090에서 같은 순위. 기본 설정 손해 geomean 0–2%. |
 | 트리 검증(EAGLE, Medusa)은? | 범위 밖. 형제 후보 루프를 병렬화하면 같은 구조를 쓸 수 있다(남은 일). |
+| SonicSampler(2026)가 더 빠르지 않나? | 공식 코드를 3090에서 같은 입력·같은 timer로 돌렸다: S4가 2.4–4.6배 빠름(노이즈 재생성 포함). 단 Sonic은 3090이 공식 지원 밖(sm90 표 차용, PDL 끔)이고 top-k/top-p·grammar까지 하는 범용 파이프라인. 또 target을 상위 128개로 잘라 T=1 전체 vocab에서는 exact가 아님(ShareGPT 평균 4.2% 확률 질량 손실). PROGRESS §5.14 |
+| Wagner et al.(2024)와 무엇이 다른가? | 그들은 exact지만 확률을 입력받아 softmax가 그대로 남고(우리 측정상 검증 시간의 75–84%), logits에서 하는 sigmoid 변형은 근사. S4는 online LSE merge로 exact이면서 확률 텐서를 없앰. 같은 계열(softmax + S1) 대비 B=1 4.9배, B=64 11.4배 |
+| step 전체 CUDA Graph는 새로운가? | 아니다. TensorRT-LLM·µSmith가 이미 쓴다. 우리 기여는 연구에서 가장 많이 쓰는 HF 경로에 batch>1·동기화 0으로 적용하고 손해(GPU 81% 대기)를 정량화한 것 |
+| 데이터가 바뀌면? | ShareGPT·HumanEval·GSM8K에서 세 방법 B=1 HF 대비 3.6–3.9배, B=64 1.8–2.0배(n=10), 최적 K=2–3으로 같다(f13, f14). 단 HumanEval·GSM8K는 few-shot으로 prompt 길이를 맞춤 |

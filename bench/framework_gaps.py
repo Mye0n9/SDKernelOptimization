@@ -45,6 +45,7 @@ def out_dir() -> Path:
 
 
 def write_rows(path: Path, rows: list[dict]):
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
@@ -286,7 +287,7 @@ def hf(K=8, new_tokens=128, sessions=5, pair="0.5b-1.5b"):
 # ----------------------------------------------------------------------------- X5 전체 decoding 시간
 @torch.inference_mode()
 def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ngk_tag="graph_ng_v1_",
-        ablation=False, out_name="x5_e2e"):
+        ablation=False, out_name="x5_e2e", dataset="sharegpt", cfgset=None):
     """요청마다 prompt 처리부터 새 토큰 N개를 모두 만들 때까지의 wall 시간(전체 decoding 시간).
 
     - HF 공식 assisted generation(B=1만 가능, K=8 고정)과 우리 loop(dynamic / graph, 검증 FlashInfer·S4, 최적 K, n-gram).
@@ -302,7 +303,7 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
     tok = AutoTokenizer.from_pretrained(tname)
     draft, target = E.load_model(dname), E.load_model(tname)
     V = min(draft.config.vocab_size, target.config.vocab_size)
-    prompts_all = G.load_prompts(tok, max(Bs) * sessions + 1).cuda()
+    prompts_all = G.load_prompts(tok, max(Bs) * sessions + 1, dataset).cuda()
     L = prompts_all.shape[1]
     acc_est = {2: 1.3, 3: 1.7, 4: 2.0, 6: 2.5, 8: 2.8}  # J1 평균 수락 길이(model draft)
     rows = []
@@ -362,14 +363,23 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
         torch.cuda.synchronize()
         return time.perf_counter() - t0, t1 - t0, steps, done
 
+    cfgset = cfgset or ("ablation" if ablation else "best")
     for B in Bs:
-        kb = G.best_k(k_tag, "s4", B, pair)
-        kn = G.best_k(ngk_tag, "onehot+s4", B, pair)
-        if ablation:  # 2(loop) × 2(검증) × 2(K) 전체 조합 + HF 공식(B=1)
+        head = ([("HF", "hf", "model", 8, None)] if B == 1 else []) + [("dyn-K8-FI", "dynamic", "model", 8, "softmax+flashinfer")]
+        if cfgset == "kselect":  # 데이터셋마다 K 다시 고르기: graph + S4, K별 전체 시간
+            cfgs = head + [(f"graph-K{K}-S4", "graph", "model", K, "s4") for K in (2, 3, 4, 6, 8)]
+        elif cfgset == "ngram":  # n-gram(prompt lookup) draft, graph + S4/FI
+            cfgs = head + [(f"ngram-K{K}-{t}", "graph", "ngram", K, ("onehot+s4" if t == "S4" else "onehot+flashinfer"))
+                           for K in (2, 4) for t in ("FI", "S4")]
+        if cfgset in ("kselect", "ngram"):
+            pass
+        elif ablation:  # 2(loop) × 2(검증) × 2(K) 전체 조합 + HF 공식(B=1)
             cfgs = ([("HF", "hf", "model", 8, None)] if B == 1 else []) + [
                 (f"{'dyn' if m == 'dynamic' else 'graph'}-K{K}-{'FI' if s == 'softmax+flashinfer' else 'S4'}", m, "model", K, s)
                 for m in ("dynamic", "graph") for K in (8, 2) for s in ("softmax+flashinfer", "s4")]
         else:
+            kb = G.best_k(k_tag, "s4", B, pair)
+            kn = G.best_k(ngk_tag, "onehot+s4", B, pair)
             cfgs = ([("HF", "hf", "model", 8, None)] if B == 1 else []) + [
             ("dyn-K8-FI", "dynamic", "model", 8, "softmax+flashinfer"),
             ("graph-K8-S4", "graph", "model", 8, "s4"),
@@ -598,6 +608,8 @@ def main():
     ap.add_argument("--K", type=int, default=8)
     ap.add_argument("--n", type=int, default=0, help="e2e/ablation 세션 수, parts 반복 수 (0 = 기본값)")
     ap.add_argument("--suffix", default="")
+    ap.add_argument("--dataset", default="sharegpt", choices=["sharegpt", "humaneval", "gsm8k"])
+    ap.add_argument("--cfgset", default=None, choices=["ablation", "kselect", "ngram"])
     a = ap.parse_args()
     if a.mode == "mem":
         mem()
@@ -609,6 +621,10 @@ def main():
         hf()
     elif a.mode == "e2e":
         e2e(sessions=a.n or 5, out_name="x5_e2e" + a.suffix)
+    elif a.mode == "ablation" and a.dataset != "sharegpt":  # 다른 데이터셋: 결과는 하위 폴더 data_<dataset>/
+        cs = a.cfgset or "ablation"
+        e2e(sessions=a.n or 5, ablation=True, cfgset=cs, dataset=a.dataset,
+            out_name=f"data_{a.dataset}/x8_{cs}" + a.suffix)
     elif a.mode == "ablation":
         e2e(sessions=a.n or 5, ablation=True, out_name="x6_ablation_e2e" + a.suffix)
     elif a.mode == "parts":
