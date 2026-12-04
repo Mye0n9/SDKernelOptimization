@@ -745,7 +745,54 @@ def f17_vs_ar():
          "(torch 2.9.1); S4 and target-only re-measured there agree within 1-3%. Sources: results/framework_gaps/*/x9_*_n10.csv")
 
 
+def f18_summary():
+    """결론용 결과 요약 표. 숫자 출처: PROGRESS §5.12–5.16 (모두 RTX 3090, n=10 또는 같은 timer)."""
+    fig = plt.figure(figsize=(13, 7.4))
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(0, 40)
+    ax.set_ylim(0, 25)
+    ax.axis("off")
+    ax.text(0.2, 24.6, "Results at a glance (RTX 3090, Qwen2.5, T=1, exact)", fontsize=13, weight="bold", color=TEXT, va="top")
+    G, R_ = "#008a17", "#ec4647"
+    secs = [
+        ("1  Verification kernel (S4 vs others, same inputs)", [
+            ("vs softmax + FlashInfer", "5.6x (B=1)  /  9.9x (B=64)", "extra memory 0.96 GiB -> 0", G),
+            ("vs SonicSampler (official code)", "2.4x (B=1)  /  4.6x (B=64)", "Sonic not exact: drops 4.2% prob. mass", G),
+            ("vs Wagner et al. (official code)", "15-18x (B=1 only)", "Wagner cannot be graph-captured", G)]),
+        ("2  End-to-end decoding, 0.5B->1.5B, 128 tokens (n=10, mean +- std)", [
+            ("vs HF assisted generation (B=1)", "3.65 s -> 1.01 s  =  3.6 +- 0.4x", "min 3.3x over 10 sessions", G),
+            ("vs baseline loop (B=64)", "15.2 s -> 7.4 s  =  2.0 +- 0.2x", "HF supports only B=1", G),
+            ("other datasets (B=1 / B=64)", "HumanEval 3.7x / 1.8x,  GSM8K 3.9x / 1.9x", "gain does not depend on data", G)]),
+        ("3  Ablation (each fix alone, vs baseline loop, B=1 / B=64)", [
+            ("whole-step CUDA Graph", "3.77x / 1.36x", "GPU idle 74% -> 0 (B=1)", G),
+            ("choose K (8 -> 2)", "1.77x / 1.94x", "fewer wasted draft forwards", G),
+            ("S4 kernel", "1.05x / 1.04x", "verify 5-10x faster, but small share of a step", TEXT2),
+            ("all three", "6.52x / 2.04x", "", G)]),
+        ("4  Limitations", [
+            ("vs target-only decoding (CUDA Graph)", "1.5B: 0.91x / 0.30x;  7B: 1.51x / 0.48x", "SD pays off only for 7B, B=1", R_),
+            ("verifier swapped, same loop", "Wagner/HF/FI 0.98-1.02,  Sonic 1.02-1.10", "kernel gain -> a few % end to end", R_),
+            ("scope", "HF research loop, one GPU type, chain only", "no serving engine (vLLM), no tree", R_)]),
+    ]
+    y = 23.0
+    widths = [11.5, 15.0, 13.0]
+    for title, rws in secs:
+        ax.text(0.2, y, title, fontsize=10.5, weight="bold", color=TEXT, va="top")
+        y -= 1.25
+        for a, b, c, col in rws:
+            ax.plot([0.2, 39.7], [y - 1.0, y - 1.0], color=GRID, lw=0.8)
+            ax.text(0.5, y - 0.5, a, fontsize=9.2, color=TEXT, va="center")
+            ax.text(0.5 + widths[0], y - 0.5, b, fontsize=9.6, color=col, va="center", weight="bold")
+            ax.text(0.5 + widths[0] + widths[1], y - 0.5, c, fontsize=8.8, color=TEXT2, va="center")
+            y -= 1.0
+        y -= 0.55
+    for ext in ("png", "pdf"):
+        fig.savefig(OUT / f"r1130_f18_summary.{ext}")
+    plt.close(fig)
+    print("wrote", OUT / "r1130_f18_summary.png")
+
+
 if __name__ == "__main__":
+    f18_summary()
     f17_vs_ar()
     f16_wagner()
     f13_datasets()

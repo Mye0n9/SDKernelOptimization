@@ -31,8 +31,8 @@
 | 단계 | 내용 | 그림 (`figures/out/`) | 핵심 숫자 |
 |---|---|---|---|
 | 1 | speculative decoding 간단 설명 | `c1130_c1_sd_overview` | draft K번 → target 1번 → 수락/보정 |
-| 2 | 기존 처리 방식과 순차적인 부분: draft K번 순차 forward, CPU가 kernel을 하나씩 launch, 검증의 softmax → FP32 확률 → sampler 왕복 | `c1130_c2_sequential_parts`, `r1130_f4_step_breakdown`, (보조) `fig5_sequential_to_parallel` | B=1 step 234 ms 중 GPU 45 ms(GPU 81% 대기), 토큰당 kernel launch 1459·동기화 6.6(HF 공식), 검증 시간의 64–96%가 softmax, K=8 draft의 61% 버려짐 |
-| 3 | 세 가지 개선: (a) CUDA Graph (b) Logits-Fused (c) K 선택 | `c1130_c3_three_fixes`, (b) `fig1b_decomposition_logits`·`r1130_f2`·`r1130_f3`·`r1130_f8`·`r1130_f1`, (c) `r1130_f5_k_sweep` | (a) launch 1459 → 0.8/토큰, 동기화 0, step 234 → 41 ms (b) 검증 B=64 4.48 → 0.49 ms, DRAM 3575 → 371 MiB, 추가 메모리 0.96 GiB → 0 (c) 최적 K=2, graph B=1 97 → 148 tok/s |
+| 2 | 기존 처리 방식과 순차적인 부분: draft K번 순차 forward, CPU가 kernel을 하나씩 launch, 검증의 softmax → FP32 확률 → sampler 왕복 | `c1130_c2_sequential_parts`, `r1130_f4_step_breakdown`, (보조) `fig5_sequential_to_parallel` | B=1 step 180 ms 중 GPU 47 ms(GPU 74% 대기, n=10), 토큰당 kernel launch 1459·동기화 6.6(HF 공식), 검증 시간의 64–96%가 softmax, K=8 draft의 61% 버려짐 |
+| 3 | 세 가지 개선: (a) CUDA Graph (b) Logits-Fused (c) K 선택 | `c1130_c3_three_fixes`, (b) `fig1b_decomposition_logits`·`r1130_f2`·`r1130_f3`·`r1130_f8`·`r1130_f1`, (c) `r1130_f5_k_sweep` | (a) launch 1459 → 0.8/토큰, 동기화 0, step 180 → 41 ms(4.4배) (b) 검증 B=64 4.47 → 0.45 ms(9.9배), DRAM 3575 → 371 MiB, 추가 메모리 0.96 GiB → 0 (c) 최적 K=2, graph B=1 80 → 127 tok/s(1.6배) |
 | 4 | 베이스라인과 전체 decoding 개선율 (n=10, 평균 ± 표준편차) | `r1130_f7_e2e_time`, 일관성은 `r1130_f12_e2e_consistency` | 128토큰: HF 공식 3.65 ± 0.32 s → 세 방법 1.01 ± 0.07 s = **3.6 ± 0.4배**(10/10 세션 3.3배 이상), B=64 기준 loop 대비 **2.0 ± 0.2배**(최소 1.79). 편차 CV: 우리 7%(B=1)·2%(B=64), HF 9%. HF 공식은 batch 1만 지원 |
 | 5 | ablation: 방법별 단독·조합, 파트별 개선 (n=10) | `r1130_f9_ablation_e2e`(평균 ± 표준편차), `r1130_f11_ablation_consistency`(세션 분포), `r1130_f10_ablation_parts`, (보조) `r1130_f6_ladder` | 단독(평균 시간 비, B=1/B=64, 기준 loop 대비): S4 1.05/1.04, Graph 3.77/1.36, K=2 1.77/1.94 → 셋 모두 6.52/2.04. 파트(토큰당): Graph는 GPU 대기 제거(B=1 51 → 13 ms), K=2는 draft 계산 감소, S4는 검증 10배 감소 → step −1.6–2.6%(B=64, 반복 표준편차의 5–10배; 전체 시간에서는 세션 편차에 묻힘). PROGRESS §5.11–5.12 |
 
@@ -42,7 +42,7 @@
 |---|---|---|---|
 | 검증 커널 | Wagner et al. 2024 (arXiv 2406.11016) | exact 검증을 vocab 타일로 병렬화(확률 입력, 모든 위치), sigmoid 변형은 근사 | 같은 문제, **공식 코드로 직접 비교함**(B=1, 3090): S4가 지연 15–18배, GPU 시간 17–19배 빠름. Wagner는 이 조건에서 HF 기준보다도 느림(GPU 2.8배; block = 위치 1개라 SM 8개만 씀, 모든 위치 eager). 확률 입력이라 softmax도 남음. 인용 필수 |
 | 검증 커널 | SonicSampler 2026 (arXiv 2607.20475, Together AI, 코드 공개) | 후처리 전체+검증 융합, top-128 후보 기반, CUDA Graph 호환 | **동시기 연구, 직접 비교함**: 3090에서 S4가 2.4–4.6배 빠름(노이즈 포함), Sonic은 top-128 절단으로 T=1 exact 아님(ShareGPT 평균 4.2% 확률 질량 손실). Lazy 구조는 Sonic에도 있음 → 우리 기여로 주장 안 함 |
-| step 실행 | µSmith (2612.02898), TensorRT-LLM (SPEED-Bench 2604.09557) | serving step 전체를 CUDA Graph 하나로 | 아이디어 자체는 기존. 우리 기여 = HF 연구 경로에 적용·정량화(GPU 81% 대기 → HF 대비 3.6배) |
+| step 실행 | µSmith (2612.02898), TensorRT-LLM (SPEED-Bench 2604.09557) | serving step 전체를 CUDA Graph 하나로 | 아이디어 자체는 기존. 우리 기여 = HF 연구 경로에 적용·정량화(GPU 74% 대기 → HF 대비 3.6배) |
 | 설정 선택 | SmartSpec (2406.14066), SpecSearch (2611.22296), MineDraft (2603.18016) | K·SD 사용 여부·pipelining을 부하에 맞게 선택 | K 선택은 그들 결과의 적용(인용). 우리 데이터(K=2–3, 3개 데이터셋)는 그들 결론을 뒷받침 |
 | 분석 | Lossless but Not Free (2607.17283) | 소비자 HW(MPS, B=1)에서 SD 해부: 프레임워크 오버헤드 지배 | 같은 결론을 CUDA·HF·batch>1에서 정량화 |
 
@@ -228,6 +228,11 @@ S4는 exact를 지키면서 logits에서 바로 검증해 softmax+FlashInfer 대
 | r1130_f15_sonic | SonicSampler 공식 코드 대비 검증 시간 + top-128 절단으로 버려지는 확률 질량 | 관련 연구 / 3단계 (b) |
 | r1130_f16_wagner | Wagner 공식 코드 대비 GPU 시간 분해(B=1) + 데이터셋별 지연 | 관련 연구 / 3단계 (b) |
 | r1130_f17_vs_ar | SD 없는 target 단독(AR-graph) 대비 전체 시간: 1.5B·7B × B=1·64, + 검증 구현 교체 시 전체 시간 | 한계 / 질문 대비 |
+| r1130_f18_summary | 결과 요약 표: 커널·전체 시간·ablation·한계 (한 장) | 결론 |
+| c1130_c4_related | 관련 연구 비교 표: 검증 커널(exact·입력·graph·batch·3090 실측) + 시스템 수준 연구 | 2. related works |
+
+개념도 `c1130_c1–c4`는 `python figures/src/fig_concepts_1130.py`(12/04: c2·c3 숫자를 n=10 측정 x6_ablation_parts_n10·x5_e2e_n10으로 갱신).
+`r1130_f6_ladder`(dynamic loop 기준 8.0배)는 HF 공식 대비 3.6배와 섞이면 과장으로 보이므로 본 발표에서는 쓰지 않는다. HF 대비 배율 출처는 `x5_e2e_n10`(3.6배) 하나로 통일.
 
 그림 글자는 영어(서버에 한글 글꼴 없음). 색은 엔티티 고정: S4 파랑, S3 주황, S2 청록, S1 노랑, 기준선 회색.
 
@@ -258,5 +263,5 @@ S4는 exact를 지키면서 logits에서 바로 검증해 softmax+FlashInfer 대
 | 커널이 15배 빠르면 전체도 빨라지나? | 아님. 같은 loop에서 검증만 바꾸면 전체 시간 차이는 수 % 이하(Wagner·HF·FI와 통계적 차이 없음, Sonic보다 2–10% 빠름). 전체 이득은 step graph·K 선택에서 나오고, S4는 exact이면서 graph에 들어가는 것이 핵심 |
 | SonicSampler(2026)가 더 빠르지 않나? | 공식 코드를 3090에서 같은 입력·같은 timer로 돌렸다: S4가 2.4–4.6배 빠름(노이즈 재생성 포함). 단 Sonic은 3090이 공식 지원 밖(sm90 표 차용, PDL 끔)이고 top-k/top-p·grammar까지 하는 범용 파이프라인. 또 target을 상위 128개로 잘라 T=1 전체 vocab에서는 exact가 아님(ShareGPT 평균 4.2% 확률 질량 손실). PROGRESS §5.14 |
 | Wagner et al.(2024)와 무엇이 다른가? | 그들은 exact지만 확률을 입력받아 softmax가 그대로 남고(우리 측정상 검증 시간의 75–84%), logits에서 하는 sigmoid 변형은 근사. S4는 online LSE merge로 exact이면서 확률 텐서를 없앰. 공식 코드를 3090에서 같은 입력으로 돌림: S4가 지연 15–18배·GPU 시간 17–19배 빠르고 수락 길이는 통계적으로 같음. Wagner는 B=1 전용(내부 sync → CUDA Graph 불가)이고, 이 조건에선 그들이 기준으로 쓴 HF 구현보다도 느렸음(논문 6–13% 개선은 A100·다른 vocab 조건). PROGRESS §5.15 |
-| step 전체 CUDA Graph는 새로운가? | 아니다. TensorRT-LLM·µSmith가 이미 쓴다. 우리 기여는 연구에서 가장 많이 쓰는 HF 경로에 batch>1·동기화 0으로 적용하고 손해(GPU 81% 대기)를 정량화한 것 |
+| step 전체 CUDA Graph는 새로운가? | 아니다. TensorRT-LLM·µSmith가 이미 쓴다. 우리 기여는 연구에서 가장 많이 쓰는 HF 경로에 batch>1·동기화 0으로 적용하고 손해(GPU 74% 대기)를 정량화한 것 |
 | 데이터가 바뀌면? | ShareGPT·HumanEval·GSM8K에서 세 방법 B=1 HF 대비 3.6–3.9배, B=64 1.8–2.0배(n=10), 최적 K=2–3으로 같다(f13, f14). 단 HumanEval·GSM8K는 few-shot으로 prompt 길이를 맞춤 |
