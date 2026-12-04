@@ -389,7 +389,7 @@ target 상위 128개 밖 draft 토큰은 항상 거부되는 것으로 추정; �
 
 ### 5.15 Wagner et al. 2024 (arXiv 2406.11016) 공식 코드와 비교 (12/04, job 944695, b27)
 코드: github.com/dwgnr/optimized-speculative-sampling @823428f, `speculative_sampling_fp32.cu`(exact 경로)를 그대로 빌드(torch cpp_extension, sm_86, -O3).
-`bench/wagner_compare.py`, 결과 `results/wagner_compare/b27/wagner_compare.csv`, 그림 `r1130_f16_wagner`. 이전 표의 "Wagner 대비"는 softmax+S1 대리값이었고 이것이 실측.
+`bench/wagner_compare.py`, 결과 `results/wagner_compare/b16/wagner_compare.csv`(946583; 처음 946695 b27 결과는 HF 버그로 대체), 그림 `r1130_f16_wagner`. 이전 표의 "Wagner 대비"는 softmax+S1 대리값이었고 이것이 실측.
 - 조건: B=1, K=8, V=151936, T=1, 같은 logits dump 3종(요청 64개 순환). Wagner·HF는 fp32 logits 입력(변환은 측정 밖).
   Wagner는 내부에 cudaDeviceSynchronize·`.item()`이 있어 CUDA Graph 불가 → 모두 호출마다 동기화한 지연(median, 300회)과 profiler GPU 시간으로 잼.
   기준선으로 Wagner 논문이 비교한 HF `_speculative_sampling`(transformers)도 같은 조건으로 잼.
