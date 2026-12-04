@@ -445,6 +445,46 @@ Sonic step 수가 일관되게 많음(K=8 B=1 33.9→36.7): top-128 절단으로
 - 해석: 커널 이득(Sonic 대비 2.4–4.6배, Wagner 대비 15–18배)은 전체 시간에서 수 % 이하로 줄어든다. 전체 시간 이득은 step graph와 K 선택에서 나오고,
   S4의 실질 장점은 "exact + graph에 들어감".
 
+### 5.17 전체 시간에서 Wagner·SonicSampler와 비교: HF loop에 검증만 교체 vs 우리 loop (12/04, job 946982, b06, n=10)
+`python -m bench.framework_gaps ablation --cfgset hfswap --n 10` → `results/framework_gaps/b06/x9_hfswap_n10*`. 그림 `r1130_f20_e2e_vs_all`(발표 06).
+- HF+Wagner: transformers `_speculative_sampling`(모듈 수준 이름)을 Wagner 공식 커널로 바꿔 HF assisted generation 그대로 실행(Wagner 논문의 통합 방식).
+  HF+S4: 같은 자리에 S4(HF가 주는 fp32 logits 그대로). 세션별 짝 배율:
+
+| B=1 (HF 3.51 ± 0.32 s 기준) | 배율 | | B=64 (Graph 없는 loop 15.01 s 기준) | 배율 |
+|---|---|---|---|---|
+| HF + Wagner | 0.97 ± 0.10 | | 우리 loop + FlashInfer | 2.02 ± 0.20 |
+| HF + S4 | 0.96 ± 0.11 | | 우리 loop + Sonic (환산) | 2.03 |
+| 우리 loop (graph K=2) + FlashInfer | 3.31 ± 0.37 | | 우리 loop + S4 | 2.07 ± 0.19 |
+| 우리 loop + Sonic (환산) | 3.38 | | | |
+| 우리 loop + S4 | 3.46 ± 0.18 | | | |
+
+- **HF loop에 커널만 바꾸면 Wagner·S4 모두 개선 없음**(Wagner 논문의 1.2–10.9%는 이 조건에서 재현 안 됨). HF loop는 GPU가 대부분 CPU를 기다려 검증 커널 차이가 묻힘.
+- 우리 loop에서는 검증 종류와 무관하게 3.3–3.5배(B=1)·2.0배(B=64) → 이득 대부분은 loop 구조. S4가 그 위에서 가장 빠름(FlashInfer 대비 B=1 +5%, B=64 +2%).
+- Sonic은 별도 환경이라 HF 측정값이 job마다 다름(3.51 vs 3.75 s) → HF 대비 배율을 직접 옮기지 않고, 이 job의 S4 배율 × Sonic job 안의 세션별 S4시간/Sonic시간(B=1 0.976 ± 0.095, B=64 0.983 ± 0.038)으로 환산.
+- HF 대비 우리 방법: 이 job 3.46 ± 0.18배, §5.12 job 3.63 ± 0.30배 → 발표에서는 "3.5–3.6배".
+
+### 5.18 draft 크기: 0.5B→7B vs 1.5B→7B (12/04, jobs 946983–946994, n=10, 128토큰, ShareGPT)
+`python -m bench.framework_gaps ablation --cfgset pair7b --pair {0.5b-7b,1.5b-7b} --Bs {1,32,64} [--only ar|sd] --n 10` → `results/framework_gaps/{b04,b06,b09}/x9_pair7b_*`. 그림 `r1130_f21_draft_size`(backup B14).
+- 기준: 같은 StaticCache + CUDA Graph로 돌린 target 단독(AR-graph). B=1 2.776 s(0.5B job)·2.760 s(1.5B job). 배율은 세션별 짝.
+- HF assisted generation은 두 쌍 모두 거부(vocab 152064 vs 151936) → HF SD 기준 없음. AR-HF(target.generate) 0.94–0.95.
+
+| B=1 (우리 loop, S4) | 0.5B→7B | 수락 tok/step | 1.5B→7B | 수락 tok/step |
+|---|---|---|---|---|
+| K=2 | 1.47 ± 0.09 | 2.20 | 1.31 ± 0.11 | 2.40 |
+| K=3 | 1.50 ± 0.17 | 2.55 | 1.30 ± 0.13 | 2.86 |
+| K=4 | **1.51 ± 0.11** | 2.95 | 1.25 ± 0.12 | 3.24 |
+| K=6 | 1.24 ± 0.18 | 3.0 | 1.09 ± 0.18 | 3.66 |
+| K=4 FlashInfer | 1.52 ± 0.17 | | 1.29 ± 0.16 | |
+
+| 큰 batch (K=2, S4) | 0.5B→7B | 1.5B→7B |
+|---|---|---|
+| B=32 | 0.59 ± 0.02 (SD 8.42 s vs AR 4.95 s), FI 0.57 | 0.51 ± 0.02 (9.64 s vs 4.89 s), FI 0.51 |
+| B=64 | 0.45 ± 0.02 (16.21 s vs 7.27 s), FI 0.45 | OOM (capture 중 prefill, 24 GB) |
+
+- 1.5B draft는 수락이 10–15% 높지만 draft 비용이 약 3배라 모든 K에서 0.5B보다 느림. 최적 K: 0.5B 3–4, 1.5B 2–3.
+- B≥32에서는 두 쌍 모두 target 단독보다 느림(0.45–0.59배). SD 이득은 7B target, B=1에서만.
+- B=32/64는 메모리 때문에 AR과 SD를 별도 job(`--only`)으로 실행(같은 프롬프트·seed).
+
 ## 6. 남은 작업
 
 | 우선 | 작업 | 메모 |

@@ -229,6 +229,9 @@ S4는 exact를 지키면서 logits에서 바로 검증해 softmax+FlashInfer 대
 | r1130_f16_wagner | Wagner 공식 코드 대비 GPU 시간 분해(B=1) + 데이터셋별 지연 | 관련 연구 / 3단계 (b) |
 | r1130_f17_vs_ar | SD 없는 target 단독(AR-graph) 대비 전체 시간: 1.5B·7B × B=1·64, + 검증 구현 교체 시 전체 시간 | 한계 / 질문 대비 |
 | r1130_f18_summary | 결과 요약 표: 커널·전체 시간·ablation·한계 (한 장) | 결론 |
+| r1130_f19_kernel_vs_all | 검증 커널 통합 비교: S4 vs softmax+FlashInfer·SonicSampler(B=1–64)·Wagner·HF(B=1, GPU 시간) | 결과 ① (본 슬라이드 05) |
+| r1130_f20_e2e_vs_all | 전체 시간 통합 비교: HF loop에 검증만 교체(Wagner·S4, 개선 없음) vs 우리 loop + FlashInfer·Sonic·S4 (B=1 3.3–3.5배, B=64 2.0배) | 결과 ② (본 슬라이드 06) |
+| r1130_f21_draft_size | 7B target에서 draft 0.5B vs 1.5B: B=1 K별 배율(1.51 vs 1.31배 최적), B=32 0.59/0.51배, B=64 0.45배/OOM (target 단독 대비) | 백업 B14 (질문: 더 큰 draft?) |
 | c1130_c4_related | 관련 연구 비교 표: 검증 커널(exact·입력·graph·batch·3090 실측) + 시스템 수준 연구 | 2. related works |
 
 개념도 `c1130_c1–c4`는 `python figures/src/fig_concepts_1130.py`(12/04: c2·c3 숫자를 n=10 측정 x6_ablation_parts_n10·x5_e2e_n10으로 갱신).

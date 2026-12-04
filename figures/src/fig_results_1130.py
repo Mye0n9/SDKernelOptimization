@@ -791,7 +791,205 @@ def f18_summary():
     print("wrote", OUT / "r1130_f18_summary.png")
 
 
+def f19_kernel_vs_all():
+    """검증 커널 통합 비교: S4 vs softmax+FlashInfer, SonicSampler, Wagner, HF (ShareGPT, 같은 입력)."""
+    so = glob.glob(str(R / "sonic_compare/*/sonic.csv"))
+    wa = glob.glob(str(R / "wagner_compare/b16/wagner_compare.csv")) or glob.glob(str(R / "wagner_compare/*/wagner_compare.csv"))
+    if not (so and wa):
+        print("sonic/wagner 결과 없음 → F19 건너뜀")
+        return
+    d = Path(so[0]).parent
+    w = "sharegpt__model-qwen0.5b-1.5b__T1"
+    rs = rows(d / "ours.csv") + rows(d / "sonic.csv")
+    t = {(int(r["B"]), r["strategy"]): float(r["ms"]) * 1e3 for r in rs if r["workload"] == w and r["impl"] != "stats"}
+    wr = {r["impl"]: r for r in rows(wa[0]) if r["workload"] == w and r["timing"].startswith("latency")}
+    gpu = {k: float(wr[k]["gpu_total_ms"]) * 1e3 for k in ("wagner exact (fp32)", "hf _speculative_sampling", "s4")}
+    Bs = [1, 4, 16, 64]
+    fi = [t[(B, "softmax+flashinfer")] for B in Bs]
+    s4 = [t[(B, "s4")] for B in Bs]
+    sn = [t[(B, "sonic kernel")] + t[(B, "noise refresh")] for B in Bs]
+    WAG, HFC, SON = "#9b8fd6", BASE_DARK, "#c9c1ee"
+    fig, (a, b) = plt.subplots(1, 2, figsize=(13, 4.4), gridspec_kw={"wspace": 0.5, "width_ratios": [1.15, 1]})
+    a.plot(Bs, fi, marker="o", ms=4, color=BASE, label="Softmax + FlashInfer (exact)")
+    a.plot(Bs, sn, marker="o", ms=4, color=WAG, ls="--", label="SonicSampler + noise refresh (top-128, not exact)")
+    a.plot(Bs, s4, marker="o", ms=5, color=C["s4"], lw=2.2, label="S4 Logits-Fused (ours, exact)")
+    a.scatter([1], [gpu["wagner exact (fp32)"]], marker="D", s=46, color="#6c5bb8", zorder=4,
+              label="Wagner et al. 2024 (exact, B=1 only)*")
+    a.scatter([1], [gpu["hf _speculative_sampling"]], marker="s", s=40, color=HFC, zorder=4, label="HF _speculative_sampling (B=1 only)*")
+    for B, f_, s_, n_ in zip(Bs, fi, s4, sn):
+        if B in (1, 64):
+            a.annotate(f"{s_:.0f} us", (B, s_), xytext=(0, -13), textcoords="offset points", ha="center", fontsize=7.5, color=C["s4"])
+    a.set_xscale("log", base=2)
+    a.set_yscale("log")
+    a.set_xticks(Bs, [str(x) for x in Bs])
+    a.set_xlim(0.7, 90)
+    a.set_xlabel("batch size B")
+    a.set_ylabel("verification time per call (us, log)")
+    a.set_title("Verification time, ShareGPT, K=8, V=151,936", fontsize=9.5)
+    a.legend(fontsize=7, loc="upper left")
+    bars = [("Wagner 2024, B=1*", gpu["wagner exact (fp32)"] / gpu["s4"], "#6c5bb8"),
+            ("HF spec. sampling, B=1*", gpu["hf _speculative_sampling"] / gpu["s4"], HFC),
+            ("Softmax+FlashInfer, B=1", fi[0] / s4[0], BASE),
+            ("Softmax+FlashInfer, B=64", fi[-1] / s4[-1], BASE),
+            ("SonicSampler, B=1", sn[0] / s4[0], WAG),
+            ("SonicSampler, B=64", sn[-1] / s4[-1], WAG)]
+    y = np.arange(len(bars))[::-1]
+    hb = b.barh(y, [v for _, v, _ in bars], 0.62, color=[c for _, _, c in bars])
+    for yy, (_, v, _) in zip(y, bars):
+        b.annotate(f"{v:.1f}x", (v, yy), xytext=(4, 0), textcoords="offset points", va="center", fontsize=9, weight="bold",
+                   color=C["s4"])
+    b.set_yticks(y, [l for l, _, _ in bars], fontsize=8.5)
+    b.set_xscale("log")
+    b.set_xlim(1, 40)
+    b.set_xticks([1, 2, 5, 10, 20], ["1x", "2x", "5x", "10x", "20x"])
+    b.axvline(1, color=TEXT2, lw=1)
+    b.set_xlabel("S4 speedup over each baseline (same inputs, same GPU)")
+    b.set_title("S4 is faster than every verifier we could run", fontsize=9.5)
+    b.grid(axis="y", visible=False)
+    fig.suptitle("Verification kernel vs all baselines (RTX 3090, official code of each method)", x=0.06, ha="left",
+                 fontsize=11, weight="bold", y=1.03)
+    save(fig, "f19_kernel_vs_all", y=-0.05, note="Same dumped Qwen2.5 0.5B->1.5B logits (ShareGPT, T=1). Lines: CUDA-Graph replay time. "
+         "*Wagner and HF synchronize with the CPU inside (.item / cudaDeviceSynchronize), so they cannot be graph-captured and "
+         "run at B=1 only: their points and bars use GPU kernel time from the profiler, compared with S4's GPU time "
+         f"({gpu['s4']:.0f} us). Sonic includes the per-step Gumbel/uniform noise refresh its engine must do (S4 draws randoms "
+         "inside); Sonic keeps only the top-128 target tokens. Sources: results/sonic_compare/b04, results/wagner_compare/b16.")
+
+
+def f20_e2e_vs_all():
+    """전체 decoding 시간 통합 비교: HF loop에 검증만 교체(Wagner·S4) vs 우리 loop(FlashInfer·Sonic·S4)."""
+    import statistics as st
+    h = glob.glob(str(R / "framework_gaps/*/x9_hfswap_n10.csv"))
+    so = glob.glob(str(R / "framework_gaps/*/x9_sonic_n10.csv"))
+    if not (h and so):
+        print("x9_hfswap / x9_sonic 없음 → F20 건너뜀")
+        return
+    h, so = rows(h[0]), rows(so[0])
+
+    def pr(rr, B, num, den):  # 세션별 (den 시간 / num 시간) = num의 속도 배율
+        w = {(r["label"], r["session"]): float(r["wall_s"]) for r in rr if int(r["B"]) == B}
+        x = [w[(den, s_)] / w[(num, s_)] for (l, s_) in w if l == num and (den, s_) in w]
+        return st.mean(x), st.stdev(x)
+
+    def sec(rr, B, lab):
+        v = [float(r["wall_s"]) for r in rr if int(r["B"]) == B and r["label"] == lab]
+        return st.mean(v)
+
+    def derived(base, ratio):  # Sonic: 이 job의 S4 배율 × (Sonic job 안의 S4시간/Sonic시간)
+        m = base[0] * ratio[0]
+        return m, m * ((base[1] / base[0]) ** 2 + (ratio[1] / ratio[0]) ** 2) ** 0.5
+    WAG, SON, FIC = "#6c5bb8", "#c9c1ee", BASE_DARK
+    s4_1, s4_64 = pr(h, 1, "graph-K2-S4", "HF"), pr(h, 64, "graph-K2-S4", "dyn-K8-FI")
+    b1 = [("HF assisted\ngeneration", (1.0, 0.0), BASE, None, sec(h, 1, "HF")),
+          ("HF + Wagner\nkernel", pr(h, 1, "HF+Wagner", "HF"), WAG, None, sec(h, 1, "HF+Wagner")),
+          ("HF + S4\nkernel", pr(h, 1, "HF+S4", "HF"), C["s4"], None, sec(h, 1, "HF+S4")),
+          ("ours +\nFlashInfer", pr(h, 1, "graph-K2-FI", "HF"), FIC, None, sec(h, 1, "graph-K2-FI")),
+          ("ours +\nSonicSampler", derived(s4_1, pr(so, 1, "graph-K2-Sonic", "graph-K2-S4")), SON, "//", None),
+          ("ours + S4\n(full method)", s4_1, C["s4"], None, sec(h, 1, "graph-K2-S4"))]
+    b64 = [("baseline loop\n(K=8, no graph)", (1.0, 0.0), BASE, None, sec(h, 64, "dyn-K8-FI")),
+           ("ours +\nFlashInfer", pr(h, 64, "graph-K2-FI", "dyn-K8-FI"), FIC, None, sec(h, 64, "graph-K2-FI")),
+           ("ours +\nSonicSampler", derived(s4_64, pr(so, 64, "graph-K2-Sonic", "graph-K2-S4")), SON, "//", None),
+           ("ours + S4\n(full method)", s4_64, C["s4"], None, sec(h, 64, "graph-K2-S4"))]
+    fig, (a, b) = plt.subplots(1, 2, figsize=(13, 4.6), gridspec_kw={"wspace": 0.18, "width_ratios": [1.45, 1]})
+    for ax, bars, ylab, top in ((a, b1, "speedup vs HF assisted generation", 4.4), (b, b64, "speedup vs baseline loop", 2.7)):
+        x = np.arange(len(bars))
+        for i, (lab, (m, e), c, hatch, secs) in enumerate(bars):
+            ax.bar(i, m, 0.62, yerr=e if e else None, capsize=3, color=c, hatch=hatch, edgecolor=TEXT2 if hatch else c, lw=0.6)
+            ax.annotate(f"{m:.2f}x" + (f"\n{secs:.2f} s" if secs else "\n(derived)"), (i, m + e), xytext=(0, 3),
+                        textcoords="offset points", ha="center", fontsize=8, color=TEXT)
+        ax.set_xticks(x, [l for l, *_ in bars], fontsize=8)
+        ax.set_ylabel(ylab)
+        ax.set_ylim(0, top)
+        ax.axhline(1, color=TEXT2, lw=0.8, ls="--")
+    a.axvline(2.5, color=GRID, lw=1.2)
+    a.text(1.0, 4.15, "HF loop, swap only the verifier", ha="center", fontsize=8.5, color=TEXT2)
+    a.text(4.0, 4.15, "our loop (step CUDA Graph, K=2)", ha="center", fontsize=8.5, color=TEXT2)
+    a.set_title("B=1, 0.5B->1.5B, 128 tokens, n=10", fontsize=9.5)
+    b.set_title("B=64 (HF and Wagner: batch 1 only)", fontsize=9.5)
+    fig.suptitle("End-to-end vs Wagner and SonicSampler: swapping the verifier moves a few %, the loop gives 3.5x",
+                 x=0.06, ha="left", fontsize=11, weight="bold", y=1.03)
+    save(fig, "f20_e2e_vs_all", y=-0.05, note="RTX 3090, ShareGPT, T=1, 10 sessions with different prompts; bars = mean of "
+         "per-session paired speedups, error bars = std. 'HF + Wagner' replaces transformers' _speculative_sampling with "
+         "Wagner's official kernel inside HF assisted generation (the integration used in their paper); 'HF + S4' does the same "
+         "with S4. SonicSampler needs its own env (torch 2.9.1), so its bar (hatched) = S4 speedup here x paired S4/Sonic time "
+         "ratio from the Sonic-env job (same prompts and seeds). Sources: results/framework_gaps/*/x9_hfswap_n10.csv, "
+         "x9_sonic_n10.csv")
+
+
+def f21_draft_size():
+    """7B target에서 draft 크기(0.5B·1.5B) 비교: K별 target 단독 대비 배율(B=1), batch별 배율."""
+    import statistics as st
+
+    def L(pat):
+        out = []
+        for q in glob.glob(str(R / "framework_gaps" / pat)):
+            out += rows(q)
+        return out
+
+    def pr(rr, B, num, den="AR-graph"):
+        w = {(r["label"], r["session"]): float(r["wall_s"]) for r in rr if int(r["B"]) == B}
+        x = [w[(den, s_)] / w[(num, s_)] for (l, s_) in w if l == num and (den, s_) in w]
+        return (st.mean(x), st.stdev(x)) if x else (float("nan"), 0.0)
+
+    def tps(rr, B, lab):
+        v = [int(r["steps"]) for r in rr if int(r["B"]) == B and r["label"] == lab]
+        return 128 / st.mean(v)
+    P = {"0.5b-7b": ("draft 0.5B", C["s4"]), "1.5b-7b": ("draft 1.5B", "#f47230")}
+    data = {k: L(f"*/x9_pair7b_{k}_*_n10.csv") for k in P}
+    if not all(data.values()):
+        print("x9_pair7b 없음 → F21 건너뜀")
+        return
+    fig, (a, b) = plt.subplots(1, 2, figsize=(12.5, 4.4), gridspec_kw={"wspace": 0.25})
+    Ks = [2, 3, 4, 6]
+    for i, (k, (lab, c)) in enumerate(P.items()):
+        m = [pr(data[k], 1, f"graph-K{K}-S4") for K in Ks]
+        xs = np.array(Ks) + (i - 0.5) * 0.12
+        a.errorbar(xs, [v for v, _ in m], yerr=[e for _, e in m], marker="o", ms=5, color=c, capsize=3, label=lab)
+        for x_, K, (v, e) in zip(xs, Ks, m):
+            up = i == 0
+            a.annotate(f"{v:.2f}x\n{tps(data[k], 1, f'graph-K{K}-S4'):.1f} tok/step", (x_, v + e if up else v - e),
+                       xytext=(0, 4 if up else -4), textcoords="offset points", ha="center",
+                       va="bottom" if up else "top", fontsize=7, color=c)
+    a.axhline(1, color=TEXT2, lw=1, ls="--")
+    a.text(1.8, 0.98, "target only (CUDA Graph) = 1", fontsize=7.5, color=TEXT2, ha="left", va="top")
+    a.set_xticks(Ks, [f"K={K}" for K in Ks])
+    a.set_ylim(0.5, 1.9)
+    a.set_ylabel("speedup vs target-only decoding")
+    a.set_title("B=1: larger draft accepts more but is slower overall", fontsize=9.5)
+    a.legend(fontsize=8, loc="upper right")
+    groups = [("B=1\n(best K)", 1), ("B=32\n(K=2)", 32), ("B=64\n(K=2)", 64)]
+    x = np.arange(len(groups))
+    for i, (k, (lab, c)) in enumerate(P.items()):
+        vals = []
+        for g, B in groups:
+            if B == 1:
+                vals.append(max((pr(data[k], 1, f"graph-K{K}-S4") for K in Ks), key=lambda t: t[0]))
+            else:
+                vals.append(pr(data[k], B, "graph-K2-S4"))
+        for j, (v, e) in enumerate(vals):
+            xx = x[j] + (i - 0.5) * 0.36
+            if np.isnan(v):
+                b.text(xx, 0.08, "OOM\n(24 GB)", ha="center", fontsize=8, color="#ec4647", weight="bold")
+                continue
+            b.bar(xx, v, 0.34, yerr=e, capsize=3, color=c, label=lab if j == 0 else None)
+            b.annotate(f"{v:.2f}x", (xx, v + e), xytext=(0, 3), textcoords="offset points", ha="center", fontsize=8)
+    b.axhline(1, color=TEXT2, lw=1, ls="--")
+    b.set_xticks(x, [g for g, _ in groups])
+    b.set_ylim(0, 2.0)
+    b.set_ylabel("speedup vs target-only decoding")
+    b.set_title("SD pays off only at small batch", fontsize=9.5)
+    b.legend(fontsize=8, loc="upper right")
+    fig.suptitle("7B target: draft 0.5B vs 1.5B (our loop: step CUDA Graph + S4), 128 tokens, n=10", x=0.06, ha="left",
+                 fontsize=11, weight="bold", y=1.03)
+    save(fig, "f21_draft_size", y=-0.05, note="RTX 3090, ShareGPT, T=1, 10 sessions; speedup = per-session paired ratio vs "
+         "target-only decoding with the same StaticCache + CUDA Graph (2.76-2.78 s at B=1). HF assisted generation refuses "
+         "both pairs (vocab 152064 vs 151936). B=32/64: target-only and SD ran as separate jobs (memory), same prompts and "
+         "seeds. 1.5B->7B at B=64 runs out of memory in prefill on a 24 GB GPU. Sources: results/framework_gaps/*/x9_pair7b_*")
+
+
 if __name__ == "__main__":
+    f21_draft_size()
+    f20_e2e_vs_all()
+    f19_kernel_vs_all()
     f18_summary()
     f17_vs_ar()
     f16_wagner()
