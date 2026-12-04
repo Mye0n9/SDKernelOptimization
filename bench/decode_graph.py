@@ -97,6 +97,39 @@ class Verify:
         if n.startswith("softmax+s"):
             fn = {"s1": kernels.s1_eager, "s2": kernels.s2_lazy, "s3": kernels.s3_multiblock}[n.split("+")[1]]
             return fn(cand, torch.softmax(d.float(), -1), torch.softmax(t.float(), -1), ua, us)[0]
+        if n == "sonic":  # SonicSampler(별도 환경 envs/sonic). graph 가능. draft 확률 bf16 + step마다 노이즈 재생성 포함
+            st = getattr(self, "_sonic", None)
+            V = t.shape[-1]
+            if st is None:
+                from sonic_sampler.core import SamplingBuffers
+                from sonic_sampler.interface import UnshardedFusedMultistep
+                with torch.device("cuda"):
+                    buf = SamplingBuffers.default(size=B, timesteps=K + 1, vocab_size=V, device=torch.device("cuda"))
+                    ver = UnshardedFusedMultistep.initialize(vocab_size=V, lookahead=K, batch_size=B, pdl=False,
+                                                             arch=90, max_top_logprobs=0)
+                st = self._sonic = (ver, buf, torch.zeros(B, K + 1, dtype=torch.int32, device="cuda"),
+                                    torch.arange(K + 1, device="cuda"))
+            ver, buf, toks, ar = st
+            toks[:, :K].copy_(cand)
+            buf.weights.gumbel.target.exponential_(1.0).log_()
+            buf.weights.uniform.uniform_(torch.finfo(torch.bfloat16).tiny, 1.0)
+            res = ver(t.to(torch.bfloat16).contiguous(), toks, buf,
+                      probabilities=torch.softmax(d.float(), -1).to(torch.bfloat16))
+            n_acc = res.offsets[:, :1].long()
+            return torch.where(ar[None] <= n_acc, res.tokens.long(), torch.full_like(res.tokens, -1, dtype=torch.long))
+        if n in ("wagner", "hf-spec"):  # B=1 전용 외부 구현(내부 .item() 동기화 → graph 불가, dynamic loop에서만)
+            assert B == 1, n
+            if n == "wagner":
+                if not hasattr(Verify, "_wagner"):
+                    from bench.wagner_compare import build_wagner
+                    Verify._wagner = build_wagner()
+                toks, m = Verify._wagner.sampling_cuda(cand, d.float(), K, t.float(), False, K)  # fp32 logits 필요
+            else:
+                from transformers.generation.utils import _speculative_sampling
+                toks, m = _speculative_sampling(cand, d.float(), K, t.float())  # 5번째 인자는 ensemble weight(v5): 넘기지 않음
+            out = torch.full((1, K + 1), -1, dtype=torch.long, device=cand.device)
+            out[:, :int(m) + 1] = toks
+            return out
         # one-hot draft(n-gram): draft logits 없음. q = e_cand
         if n == "onehot+s4":
             return kernels.s4_logits_onehot(cand, t, ua, us)[0]
@@ -281,6 +314,23 @@ class StaticDecoder:
             g.replay()
         else:
             self.step()
+
+
+class ARDecoder(StaticDecoder):
+    """SD 없는 기준: target만으로 step마다 토큰 1개(T=1, Gumbel-max). StaticCache + 같은 mask 방식이라 graph로 잡을 수 있다."""
+
+    def __init__(self, target, V, B, max_len, attn="sdpa"):
+        super().__init__(None, target, V, 0, B, max_len, Verify("s4", B, 0), attn)
+
+    @torch.inference_mode()
+    def step(self):
+        s0 = self.slot.clone()
+        self._set(self.vt, s0, torch.ones(self.B, 1, dtype=torch.bool, device=self.vt.device))
+        lg = self.target(self.cur[:, None], attention_mask=self._mask(self.vt, s0, 1), position_ids=self.P[:, None],
+                         past_key_values=self.tc, use_cache=True, logits_to_keep=1).logits[:, -1, :self.V]
+        self.cur.copy_(gumbel_sample(lg))
+        self.P.add_(1)
+        self.slot.add_(1)
 
 
 class NgramDecoder(StaticDecoder):

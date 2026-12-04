@@ -47,7 +47,7 @@ def out_dir() -> Path:
 def write_rows(path: Path, rows: list[dict]):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for r in rows for k in r)))
         w.writeheader()
         w.writerows(rows)
     print(f"wrote {path}", flush=True)
@@ -287,7 +287,7 @@ def hf(K=8, new_tokens=128, sessions=5, pair="0.5b-1.5b"):
 # ----------------------------------------------------------------------------- X5 전체 decoding 시간
 @torch.inference_mode()
 def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ngk_tag="graph_ng_v1_",
-        ablation=False, out_name="x5_e2e", dataset="sharegpt", cfgset=None):
+        ablation=False, out_name="x5_e2e", dataset="sharegpt", cfgset=None, only=None):
     """요청마다 prompt 처리부터 새 토큰 N개를 모두 만들 때까지의 wall 시간(전체 decoding 시간).
 
     - HF 공식 assisted generation(B=1만 가능, K=8 고정)과 우리 loop(dynamic / graph, 검증 FlashInfer·S4, 최적 K, n-gram).
@@ -363,6 +363,26 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
         torch.cuda.synchronize()
         return time.perf_counter() - t0, t1 - t0, steps, done
 
+    def gen_ar_hf(ids):  # SD 없음: HF 공식 generate, target만
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        out = target.generate(ids, attention_mask=torch.ones_like(ids), do_sample=True, temperature=1.0, top_k=0,
+                              top_p=1.0, max_new_tokens=N, min_new_tokens=N, pad_token_id=tok.eos_token_id)
+        torch.cuda.synchronize()
+        assert out.shape[1] - ids.shape[1] == N
+        return time.perf_counter() - t0, float("nan"), N, True
+
+    def gen_ar_graph(dec, prompt, seed):  # SD 없음: 우리 StaticCache + CUDA Graph, 토큰 수가 정해져 있어 중간 동기화 없음
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        dec.prefill(prompt, seed)
+        torch.cuda.synchronize()
+        t1 = time.perf_counter()
+        for _ in range(N):
+            dec.run(True)
+        torch.cuda.synchronize()
+        return time.perf_counter() - t0, t1 - t0, N, True
+
     cfgset = cfgset or ("ablation" if ablation else "best")
     for B in Bs:
         head = ([("HF", "hf", "model", 8, None)] if B == 1 else []) + [("dyn-K8-FI", "dynamic", "model", 8, "softmax+flashinfer")]
@@ -371,7 +391,21 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
         elif cfgset == "ngram":  # n-gram(prompt lookup) draft, graph + S4/FI
             cfgs = head + [(f"ngram-K{K}-{t}", "graph", "ngram", K, ("onehot+s4" if t == "S4" else "onehot+flashinfer"))
                            for K in (2, 4) for t in ("FI", "S4")]
-        if cfgset in ("kselect", "ngram"):
+        elif cfgset == "baselines" and pair != "0.5b-1.5b":  # 큰 target(7B): 메모리 때문에 B=64는 K=2 graph 하나만
+            Ks = (2, 4) if B == 1 else (2,)
+            cfgs = [("AR-HF", "ar-hf", None, 0, None), ("AR-graph", "ar-graph", None, 0, None)] + [  # HF 공식 SD는 7B·0.5B vocab 크기가 달라 거부함
+                (f"graph-K{K}-{t}", "graph", "model", K, s) for K in Ks for t, s in (("S4", "s4"), ("FI", "softmax+flashinfer"))]
+        elif cfgset == "baselines":  # SD 없는 기준(AR) + dynamic loop에 외부 검증 구현(Wagner·HF, B=1 전용) 끼우기
+            cfgs = head + [("AR-HF", "ar-hf", None, 0, None), ("AR-graph", "ar-graph", None, 0, None),
+                           ("graph-K2-S4", "graph", "model", 2, "s4")]
+            if B == 1:
+                cfgs += [(f"dyn-K{K}-{t}", "dynamic", "model", K, s) for K in (8, 2)
+                         for t, s in (("FI", "softmax+flashinfer"), ("S4", "s4"), ("Wagner", "wagner"), ("HFspec", "hf-spec"))
+                         if (K, t) != (8, "FI")]
+        elif cfgset == "sonic":  # envs/sonic에서 실행(FlashInfer 없음): Sonic vs S4를 같은 graph loop에, AR-graph 기준
+            cfgs = ([("HF", "hf", "model", 8, None)] if B == 1 else []) + [("AR-graph", "ar-graph", None, 0, None)] + [
+                (f"graph-K{K}-{t}", "graph", "model", K, s) for K in (2, 8) for t, s in (("S4", "s4"), ("Sonic", "sonic"))]
+        if cfgset in ("kselect", "ngram", "baselines", "sonic"):
             pass
         elif ablation:  # 2(loop) × 2(검증) × 2(K) 전체 조합 + HF 공식(B=1)
             cfgs = ([("HF", "hf", "model", 8, None)] if B == 1 else []) + [
@@ -387,6 +421,10 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
             (f"graph-K{kb}-S4", "graph", "model", kb, "s4"),
             (f"ngram-K{kn}-FI", "graph", "ngram", kn, "onehot+flashinfer"),
             (f"ngram-K{kn}-S4", "graph", "ngram", kn, "onehot+s4")]
+        if only == "ar":  # 메모리: SD decoder와 AR decoder를 한 프로세스에 같이 못 올릴 때(7B B=64) 나눠 실행
+            cfgs = [c for c in cfgs if c[1].startswith("ar-")]
+        elif only == "sd":
+            cfgs = [c for c in cfgs if not c[1].startswith("ar-")]
         verifies = {(s, K): G.Verify(s, B, K) for _, m, _, K, s in cfgs if s}
         decs, pool = {}, None
         for _, m, dk, K, s in cfgs:
@@ -399,11 +437,19 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
                 d.verify = verifies[(s, K)]
                 g = d.capture(prompts_all[:B], seed=0, key=s, pool=pool)
                 pool = pool if pool is not None else g.pool()
+        ar_dec = None
+        if any(c[1] == "ar-graph" for c in cfgs):
+            ar_dec = G.ARDecoder(target, V, B, (L + N + 64 + 63) // 64 * 64)
+            ar_dec.capture(prompts_all[:B], seed=0, pool=pool)
         print(f"B={B}: graph 준비 끝, M = " + ", ".join(f"{k}:{d.M}" for k, d in decs.items()), flush=True)
 
         def run(label, m, dk, K, s, prompt, seed):
             if m == "hf":
                 return gen_hf(prompt)
+            if m == "ar-hf":
+                return gen_ar_hf(prompt)
+            if m == "ar-graph":
+                return gen_ar_graph(ar_dec, prompt, seed)
             if m == "dynamic":
                 return gen_dynamic(prompt, K, verifies[(s, K)], seed)
             d = decs[(dk, K)]
@@ -427,6 +473,9 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
         for d in decs.values():
             d.graph, d.graphs = None, {}
         decs.clear()
+        if ar_dec is not None:
+            ar_dec.graph = None
+        ar_dec = None
         pool = None
         torch.cuda.empty_cache()
     write_rows(out_dir() / f"{out_name}.csv", rows)
@@ -452,6 +501,10 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
                          "tokens_per_s": float(np.median([r["tokens_per_s"] for r in rs])),
                          f"x_vs_base": float(np.median(xs)) if xs else float("nan"), "base": base_label,
                          "all_complete": all(r["complete"] for r in rs)})
+            ar = [b["wall_s"] / r["wall_s"] for r in rs for b in rows
+                  if b["B"] == B and b["label"] == "AR-graph" and b["session"] == r["session"]]
+            if ar:
+                summ[-1].update({"x_vs_ar_mean": float(np.mean(ar)), "x_vs_ar_std": sd(ar)})
             r = summ[-1]
             print(f"SUMMARY B={B:<3d} {lab:16s} n={len(rs)} wall={r['wall_mean_s']:7.3f}±{r['wall_std_s']:.3f}s "
                   f"(CV {100 * r['wall_cv']:4.1f}%) tok/s={r['tps_mean']:8.1f}±{r['tps_std']:6.1f} "
@@ -608,8 +661,11 @@ def main():
     ap.add_argument("--K", type=int, default=8)
     ap.add_argument("--n", type=int, default=0, help="e2e/ablation 세션 수, parts 반복 수 (0 = 기본값)")
     ap.add_argument("--suffix", default="")
+    ap.add_argument("--pair", default="0.5b-1.5b", choices=["0.5b-1.5b", "0.5b-7b"])
+    ap.add_argument("--Bs", type=int, nargs="+", default=[1, 64])
+    ap.add_argument("--only", default=None, choices=["ar", "sd"])
     ap.add_argument("--dataset", default="sharegpt", choices=["sharegpt", "humaneval", "gsm8k"])
-    ap.add_argument("--cfgset", default=None, choices=["ablation", "kselect", "ngram"])
+    ap.add_argument("--cfgset", default=None, choices=["ablation", "kselect", "ngram", "baselines", "sonic"])
     a = ap.parse_args()
     if a.mode == "mem":
         mem()
@@ -621,6 +677,10 @@ def main():
         hf()
     elif a.mode == "e2e":
         e2e(sessions=a.n or 5, out_name="x5_e2e" + a.suffix)
+    elif a.mode == "ablation" and a.cfgset in ("baselines", "sonic"):  # SD 없는 기준 + 외부 검증 구현을 loop에
+        tag = "" if a.pair == "0.5b-1.5b" else f"_{a.pair}"
+        e2e(sessions=a.n or 5, ablation=True, cfgset=a.cfgset, dataset=a.dataset, pair=a.pair, Bs=tuple(a.Bs), only=a.only,
+            out_name=("" if a.dataset == "sharegpt" else f"data_{a.dataset}/") + f"x9_{a.cfgset}{tag}" + a.suffix)
     elif a.mode == "ablation" and a.dataset != "sharegpt":  # 다른 데이터셋: 결과는 하위 폴더 data_<dataset>/
         cs = a.cfgset or "ablation"
         e2e(sessions=a.n or 5, ablation=True, cfgset=cs, dataset=a.dataset,

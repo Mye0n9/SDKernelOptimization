@@ -1,0 +1,22 @@
+B,K,V,gpu,gpu_other_ms,gpu_sampling_kernel_ms,gpu_softmax_ms,gpu_total_ms,host,impl,mean_accept,ms,se,timing,workload
+1,8,151936,NVIDIA GeForce RTX 3090,0.08214080000000136,0.33116545000000003,0.10595485000000013,0.5192611000000016,b16,wagner exact (fp32),,0.884651499291067,,latency (sync per call),sharegpt__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,0.030192924999999975,,,0.030192924999999975,b16,s4,,0.05473900091601536,,latency (sync per call),sharegpt__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,0.07238252499999998,,0.09736395000000006,0.16974647500000004,b16,softmax+flashinfer,,0.1999019987124484,,latency (sync per call),sharegpt__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,0.08917000000000083,,0.10404047499999995,0.19321047500000077,b16,hf _speculative_sampling,,0.7557789995189523,,latency (sync per call),sharegpt__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,,,,nan,b16,s4,,0.032646399736404416,,cuda graph replay,sharegpt__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,,,,nan,b16,accept:wagner,2.9052734375,nan,0.06177794704932628,mean accepted,sharegpt__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,,,,nan,b16,accept:s4,2.89599609375,nan,0.06160640326071666,mean accepted,sharegpt__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,0.08228087500000049,0.33097187500000025,0.10578927500000038,0.5190420250000012,b16,wagner exact (fp32),,0.9864300009212457,,latency (sync per call),humaneval__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,0.02808570000000004,,,0.02808570000000004,b16,s4,,0.055249502111109905,,latency (sync per call),humaneval__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,0.06988365000000013,,0.09680487499999993,0.16668852500000006,b16,softmax+flashinfer,,0.1929970003402559,,latency (sync per call),humaneval__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,0.08726842499999858,,0.10258922500000012,0.1898576499999987,b16,hf _speculative_sampling,,0.7625640009791823,,latency (sync per call),humaneval__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,,,,nan,b16,s4,,0.021632000058889392,,cuda graph replay,humaneval__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,,,,nan,b16,accept:wagner,4.1142578125,nan,0.0693002763567113,mean accepted,humaneval__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,,,,nan,b16,accept:s4,3.9814453125,nan,0.06922115644121012,mean accepted,humaneval__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,0.08162917500000169,0.33240662500000057,0.10608619999999973,0.520122000000002,b16,wagner exact (fp32),,0.9954699999070726,,latency (sync per call),gsm8k__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,0.02754254999999995,,,0.02754254999999995,b16,s4,,0.05514900112757459,,latency (sync per call),gsm8k__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,0.06977185000000005,,0.09744849999999997,0.16722035000000002,b16,softmax+flashinfer,,0.1943970000866102,,latency (sync per call),gsm8k__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,0.08679530000000085,,0.10329255000000033,0.19008785000000117,b16,hf _speculative_sampling,,0.7589180022478104,,latency (sync per call),gsm8k__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,,,,nan,b16,s4,,0.02882959991693497,,cuda graph replay,gsm8k__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,,,,nan,b16,accept:wagner,4.57568359375,nan,0.06879442521024753,mean accepted,gsm8k__model-qwen0.5b-1.5b__T1
+1,8,151936,NVIDIA GeForce RTX 3090,,,,nan,b16,accept:s4,4.52587890625,nan,0.06894045098728131,mean accepted,gsm8k__model-qwen0.5b-1.5b__T1

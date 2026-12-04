@@ -398,7 +398,7 @@ target 상위 128개 밖 draft 토큰은 항상 거부되는 것으로 추정; �
 
 | 구현 | 지연(호출당 동기화) | GPU kernel 시간 | 내역 |
 |---|---|---|---|
-| HF `_speculative_sampling` | 707 | 181 | softmax 102 + 나머지 78 |
+| HF `_speculative_sampling` | 756 | 193 | softmax 104 + 나머지 89 (job 946583 재측정*) |
 | **Wagner exact (fp32)** | 866 | 510 | softmax 104 + sampling_kernel 325 + 나머지 81 |
 | softmax+FlashInfer | 210 | 167 | softmax 96 + 나머지 71 |
 | **S4** | **56** | **30** | 커널 1개 (graph replay 33) |
@@ -409,6 +409,41 @@ target 상위 128개 밖 draft 토큰은 항상 거부되는 것으로 추정; �
   조건이 달라 "논문 결과가 틀렸다"가 아니라 "우리 조건에서는 재현 안 됨"으로만 말함.
 - 수락 길이(요청 64 × 32회, 평균 ± SE): ShareGPT Wagner 2.905±0.062 vs S4 2.896±0.062, HumanEval 4.114±0.069 vs 3.981±0.069, GSM8K 4.576±0.069 vs 4.526±0.069
   → 모두 비대응 SE 기준 1.4σ 이내(둘 다 exact라 기대값 같음). 같은 요청이라 대응 검정이 더 엄격하지만 표본별 값을 저장하지 않아 안 함.
+- *버그 수정: transformers 5.x `_speculative_sampling`의 5번째 인자는 `assistant_ensemble_weight`라 처음(job 944695)에 `False`를 넘겨 항상 수락하는 경로를 쟀음
+  (707/181 µs). 인자를 빼고 재측정(946583, b16). Wagner·S4·FlashInfer 숫자와 수락 길이는 영향 없음.
+
+### 5.16 전체 decoding 시간: SD 없는 기준(target 단독)·외부 검증 구현을 loop에 (12/04, n=10, 128토큰, ShareGPT)
+`python -m bench.framework_gaps ablation --cfgset {baselines,sonic} [--pair 0.5b-7b --Bs .. --only ar|sd] --n 10`.
+결과 `results/framework_gaps/b16/x9_baselines_n10*`(946582), `b04/x9_sonic_n10*`(946726, envs/sonic), 7B는
+`b26/x9_baselines_0.5b-7b_{B1,B64ar}_n10*`(946795·946796), `b27/x9_baselines_0.5b-7b_B64sd_n10*`(946797). 그림 `r1130_f17_vs_ar`.
+- 새 기준: **AR-HF**(HF `generate`, target만) · **AR-graph**(`decode_graph.ARDecoder`: 같은 StaticCache + CUDA Graph, step당 1토큰,
+  토큰 수가 정해져 중간 동기화 없음). 배율은 같은 세션의 AR-graph 대비(세션 짝지음).
+
+**(a) SD가 target 단독보다 빠른가** (평균 ± 표준편차, s)
+
+| 조합 | B | AR-HF | **AR-graph** | 우리 SD (graph+S4, 최적 K) | AR-graph 대비 | HF 공식 SD |
+|---|---|---|---|---|---|---|
+| 0.5B→1.5B | 1 | 2.87±0.03 | 0.93±0.00 | 1.02±0.07 (K=2) | **0.91±0.07배** | 3.83±0.37 |
+| 0.5B→1.5B | 64 | 3.67±0.01 | 2.23±0.00 | 7.44±0.16 (K=2) | **0.30배** | – |
+| 0.5B→7B | 1 | 2.91±0.02 | 2.78±0.01 | 1.86±0.14 (K=4) | **1.51±0.11배** (K=2 1.46) | 거부됨* |
+| 0.5B→7B | 64 | 8.45±0.19 | 8.08±0.15 | 16.97±0.57 (K=2) | **0.48±0.02배** | – |
+
+- **1.5B target에서는 SD가 최적화된 target 단독보다 느림**(B=1 −9%, B=64 3.3배 느림). HF 공식끼리도 SD 3.83 s > AR 2.87 s.
+  draft 0.5B가 target의 1/3이라 draft 비용이 크고, 1.5B는 3090에서 토큰당 약 7 ms로 이미 빠름.
+- **7B target, B=1에서는 SD가 1.5배 빠름**(AR-graph 대비, 10/10 세션). 7B는 memory-bound라 AR에서 graph 이득이 작음(2.91→2.78 s).
+- **B=64에서는 두 조합 모두 SD가 손해**(0.30–0.48배): target 단독도 GPU 계산을 채우므로 K+1토큰 검증·draft 비용이 그대로 추가됨.
+  7B B=64 AR·SD는 메모리 때문에 별도 job(b26·b27, 같은 prompt·seed)으로 잼.
+- *HF assisted generation은 7B(152064)·0.5B(151936) vocab 크기 차이로 "다른 tokenizer"라며 거부.
+
+**(b) Graph 없는 loop(B=1, 1.5B)에서 검증만 교체**: 세션 짝 S4 대비 시간 비 Wagner 0.98±0.11(K=2)·0.98±0.26(K=8),
+HF `_speculative_sampling` 0.98±0.12·0.98±0.26, FlashInfer 0.99±0.08·1.06±0.26 → **차이 없음**(검증 1 ms 미만 × 수십 step이
+수락 길이에 따른 step 수 편차보다 작음). Wagner는 내부 동기화로 graph loop에는 넣을 수 없음.
+
+**(c) 같은 graph loop에서 S4 vs SonicSampler**(envs/sonic, 1.5B): Sonic/S4 시간 비 B=1 K=2 1.03±0.11, K=8 1.10±0.16,
+B=64 K=2 1.02±0.04, K=8 1.04±0.12 → S4가 평균 2–10% 빠르나 대부분 편차 안(B=64 K=2는 평균의 SE 약 1.5배).
+Sonic step 수가 일관되게 많음(K=8 B=1 33.9→36.7): top-128 절단으로 수락이 줄어드는 것과 같은 방향. 이 환경에서 다시 잰 S4·AR-graph는 specsamp 환경과 1–3% 안.
+- 해석: 커널 이득(Sonic 대비 2.4–4.6배, Wagner 대비 15–18배)은 전체 시간에서 수 % 이하로 줄어든다. 전체 시간 이득은 step graph와 K 선택에서 나오고,
+  S4의 실질 장점은 "exact + graph에 들어감".
 
 ## 6. 남은 작업
 
