@@ -383,6 +383,35 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
         torch.cuda.synchronize()
         return time.perf_counter() - t0, t1 - t0, N, True
 
+    def swap_fn(kind):  # HF assisted generation의 검증 함수만 교체 (Wagner 논문의 통합 방식과 같음)
+        if kind == "wagner":
+            if not hasattr(G.Verify, "_wagner"):
+                from bench.wagner_compare import build_wagner
+                G.Verify._wagner = build_wagner()
+            W = G.Verify._wagner
+
+            def fn(cand_ids, cand_logits, k, new_logits, assistant_ensemble_weight=None):
+                return W.sampling_cuda(cand_ids, cand_logits.float().contiguous(), k, new_logits.float().contiguous(), False, k)
+            return fn
+        from specsamp import kernels
+
+        def fn(cand_ids, cand_logits, k, new_logits, assistant_ensemble_weight=None):  # S4: HF가 주는 fp32 logits 그대로
+            c = cand_ids[:, -k:].contiguous()
+            out = kernels.s4_logits(c, cand_logits.float().contiguous(), new_logits.float().contiguous(),
+                                    torch.rand(1, k, device=c.device), torch.rand(1, device=c.device))[0]
+            n = int((out >= 0).sum()) - 1
+            return out[:, :n + 1], n
+        return fn
+
+    def gen_hf_swap(ids, kind):
+        import transformers.generation.utils as U
+        orig = U._speculative_sampling
+        U._speculative_sampling = swap_fn(kind)
+        try:
+            return gen_hf(ids)
+        finally:
+            U._speculative_sampling = orig
+
     cfgset = cfgset or ("ablation" if ablation else "best")
     for B in Bs:
         head = ([("HF", "hf", "model", 8, None)] if B == 1 else []) + [("dyn-K8-FI", "dynamic", "model", 8, "softmax+flashinfer")]
@@ -391,6 +420,14 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
         elif cfgset == "ngram":  # n-gram(prompt lookup) draft, graph + S4/FI
             cfgs = head + [(f"ngram-K{K}-{t}", "graph", "ngram", K, ("onehot+s4" if t == "S4" else "onehot+flashinfer"))
                            for K in (2, 4) for t in ("FI", "S4")]
+        elif cfgset == "pair7b":  # 7B target에서 draft 크기 비교(0.5B·1.5B): SD 없는 기준 + K별 graph+S4, K=4 FlashInfer
+            if B == 1:
+                cfgs = [("AR-HF", "ar-hf", None, 0, None), ("AR-graph", "ar-graph", None, 0, None)] + [
+                    (f"graph-K{K}-S4", "graph", "model", K, "s4") for K in (2, 3, 4, 6)] + [
+                    ("graph-K4-FI", "graph", "model", 4, "softmax+flashinfer")]
+            else:
+                cfgs = [("AR-HF", "ar-hf", None, 0, None), ("AR-graph", "ar-graph", None, 0, None),
+                        ("graph-K2-S4", "graph", "model", 2, "s4"), ("graph-K2-FI", "graph", "model", 2, "softmax+flashinfer")]
         elif cfgset == "baselines" and pair != "0.5b-1.5b":  # 큰 target(7B): 메모리 때문에 B=64는 K=2 graph 하나만
             Ks = (2, 4) if B == 1 else (2,)
             cfgs = [("AR-HF", "ar-hf", None, 0, None), ("AR-graph", "ar-graph", None, 0, None)] + [  # HF 공식 SD는 7B·0.5B vocab 크기가 달라 거부함
@@ -402,10 +439,14 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
                 cfgs += [(f"dyn-K{K}-{t}", "dynamic", "model", K, s) for K in (8, 2)
                          for t, s in (("FI", "softmax+flashinfer"), ("S4", "s4"), ("Wagner", "wagner"), ("HFspec", "hf-spec"))
                          if (K, t) != (8, "FI")]
+        elif cfgset == "hfswap":  # 전체 시간에서 Wagner와 비교: HF generate에 검증만 교체 + 우리 loop (envs/sonic의 x9_sonic과 짝)
+            cfgs = ([("HF", "hf", "model", 8, None), ("HF+Wagner", "hf-wagner", "model", 8, None),
+                     ("HF+S4", "hf-s4", "model", 8, None)] if B == 1 else [("dyn-K8-FI", "dynamic", "model", 8, "softmax+flashinfer")]) + [
+                ("graph-K2-FI", "graph", "model", 2, "softmax+flashinfer"), ("graph-K2-S4", "graph", "model", 2, "s4")]
         elif cfgset == "sonic":  # envs/sonic에서 실행(FlashInfer 없음): Sonic vs S4를 같은 graph loop에, AR-graph 기준
             cfgs = ([("HF", "hf", "model", 8, None)] if B == 1 else []) + [("AR-graph", "ar-graph", None, 0, None)] + [
                 (f"graph-K{K}-{t}", "graph", "model", K, s) for K in (2, 8) for t, s in (("S4", "s4"), ("Sonic", "sonic"))]
-        if cfgset in ("kselect", "ngram", "baselines", "sonic"):
+        if cfgset in ("kselect", "ngram", "baselines", "sonic", "hfswap", "pair7b"):
             pass
         elif ablation:  # 2(loop) × 2(검증) × 2(K) 전체 조합 + HF 공식(B=1)
             cfgs = ([("HF", "hf", "model", 8, None)] if B == 1 else []) + [
@@ -446,6 +487,8 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
         def run(label, m, dk, K, s, prompt, seed):
             if m == "hf":
                 return gen_hf(prompt)
+            if m in ("hf-wagner", "hf-s4"):
+                return gen_hf_swap(prompt, m[3:])
             if m == "ar-hf":
                 return gen_ar_hf(prompt)
             if m == "ar-graph":
@@ -661,11 +704,11 @@ def main():
     ap.add_argument("--K", type=int, default=8)
     ap.add_argument("--n", type=int, default=0, help="e2e/ablation 세션 수, parts 반복 수 (0 = 기본값)")
     ap.add_argument("--suffix", default="")
-    ap.add_argument("--pair", default="0.5b-1.5b", choices=["0.5b-1.5b", "0.5b-7b"])
+    ap.add_argument("--pair", default="0.5b-1.5b", choices=["0.5b-1.5b", "0.5b-7b", "1.5b-7b"])
     ap.add_argument("--Bs", type=int, nargs="+", default=[1, 64])
     ap.add_argument("--only", default=None, choices=["ar", "sd"])
     ap.add_argument("--dataset", default="sharegpt", choices=["sharegpt", "humaneval", "gsm8k"])
-    ap.add_argument("--cfgset", default=None, choices=["ablation", "kselect", "ngram", "baselines", "sonic"])
+    ap.add_argument("--cfgset", default=None, choices=["ablation", "kselect", "ngram", "baselines", "sonic", "hfswap", "pair7b"])
     a = ap.parse_args()
     if a.mode == "mem":
         mem()
@@ -677,7 +720,7 @@ def main():
         hf()
     elif a.mode == "e2e":
         e2e(sessions=a.n or 5, out_name="x5_e2e" + a.suffix)
-    elif a.mode == "ablation" and a.cfgset in ("baselines", "sonic"):  # SD 없는 기준 + 외부 검증 구현을 loop에
+    elif a.mode == "ablation" and a.cfgset in ("baselines", "sonic", "hfswap", "pair7b"):  # SD 없는 기준 + 외부 검증 구현을 loop에
         tag = "" if a.pair == "0.5b-1.5b" else f"_{a.pair}"
         e2e(sessions=a.n or 5, ablation=True, cfgset=a.cfgset, dataset=a.dataset, pair=a.pair, Bs=tuple(a.Bs), only=a.only,
             out_name=("" if a.dataset == "sharegpt" else f"data_{a.dataset}/") + f"x9_{a.cfgset}{tag}" + a.suffix)

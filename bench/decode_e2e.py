@@ -42,7 +42,8 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 RES = ROOT / "results" / "decode_e2e"
 PAIRS = {"0.5b-1.5b": ("Qwen/Qwen2.5-0.5B", "Qwen/Qwen2.5-1.5B"),
-         "0.5b-7b": ("Qwen/Qwen2.5-0.5B", "Qwen/Qwen2.5-7B")}
+         "0.5b-7b": ("Qwen/Qwen2.5-0.5B", "Qwen/Qwen2.5-7B"),
+         "1.5b-7b": ("Qwen/Qwen2.5-1.5B", "Qwen/Qwen2.5-7B")}
 STRATEGIES = ["softmax+flashinfer", "softmax+vllm", "softmax+s3", "s4"]
 BASE = "softmax+flashinfer"
 PROMPT_LEN = 256
