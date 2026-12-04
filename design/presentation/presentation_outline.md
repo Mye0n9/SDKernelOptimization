@@ -177,6 +177,9 @@ S4는 exact를 지키면서 logits에서 바로 검증해 softmax+FlashInfer 대
 - 측정은 HF eager loop(엔진 아님), RTX 3090 중심, chain 검증만(트리 검증 제외), temperature 1·전체 vocab.
 - Logits-Fused의 마지막 block 병목(행 j sampling 분할 여지), FP32/FP64 경계 불일치 1–3건 원인 확인.
 - 다음: 엔진(vLLM) 통합으로 step 이득 확인, 트리 검증으로 확장.
+- **SD 자체의 이득은 모델 조합에 달림 (§5.16, `r1130_f17_vs_ar`)**: 같은 CUDA Graph로 최적화한 target 단독 decoding 대비 0.5B→1.5B는 B=1 0.91배·B=64 0.30배(SD가 느림),
+  0.5B→7B는 B=1 **1.51배**·B=64 0.48배. → "큰 target, 작은 batch에서 SD가 이득"이라는 알려진 조건을 3090에서 재확인. 1.5B 결과(HF 공식 SD 대비 3.7배)는 "HF SD 경로의 오버헤드 제거"로만 말한다.
+- 검증 커널 이득은 전체 시간에서 수 % 이하: 같은 loop에서 Wagner·HF·FlashInfer와 차이 없음(graph 없음), SonicSampler보다 평균 2–10% 빠르나 편차 안.
 
 **S14. 결론 (3문장)**
 - S1(Fused-Eager)은 B=1에서만 이득이고, S2·S3(Lazy, Split-Lazy)는 작은 배치에서 검증 커널을 2–5배, S4(Logits-Fused)는 softmax를 없애 큰 배치(B=64)에서 약 10배 줄인다.
@@ -224,6 +227,7 @@ S4는 exact를 지키면서 logits에서 바로 검증해 softmax+FlashInfer 대
 | r1130_f14_kselect | 데이터별 K 2–8 전체 시간: 최적 K=2–3 | 3단계 (c) K 선택 |
 | r1130_f15_sonic | SonicSampler 공식 코드 대비 검증 시간 + top-128 절단으로 버려지는 확률 질량 | 관련 연구 / 3단계 (b) |
 | r1130_f16_wagner | Wagner 공식 코드 대비 GPU 시간 분해(B=1) + 데이터셋별 지연 | 관련 연구 / 3단계 (b) |
+| r1130_f17_vs_ar | SD 없는 target 단독(AR-graph) 대비 전체 시간: 1.5B·7B × B=1·64, + 검증 구현 교체 시 전체 시간 | 한계 / 질문 대비 |
 
 그림 글자는 영어(서버에 한글 글꼴 없음). 색은 엔티티 고정: S4 파랑, S3 주황, S2 청록, S1 노랑, 기준선 회색.
 
@@ -250,6 +254,8 @@ S4는 exact를 지키면서 logits에서 바로 검증해 softmax+FlashInfer 대
 | 합성 입력을 왜 썼나? | 조건을 넓게 훑기 위해. 실제 logits에서 배율이 달라지는 것을 확인해 결론은 실제 입력 기준으로 냈다. |
 | 다른 GPU에서도 되나? | A6000, PRO 6000, 3090에서 같은 순위. 기본 설정 손해 geomean 0–2%. |
 | 트리 검증(EAGLE, Medusa)은? | 범위 밖. 형제 후보 루프를 병렬화하면 같은 구조를 쓸 수 있다(남은 일). |
+| SD를 안 쓰는 것보다 빠른가? | 같은 CUDA Graph로 최적화한 target 단독과 비교: 0.5B→7B B=1에서 1.5배 빠름. 0.5B→1.5B와 B=64에서는 target 단독이 더 빠름(draft가 target 대비 크고, 큰 batch는 이미 GPU를 채움). PROGRESS §5.16 |
+| 커널이 15배 빠르면 전체도 빨라지나? | 아님. 같은 loop에서 검증만 바꾸면 전체 시간 차이는 수 % 이하(Wagner·HF·FI와 통계적 차이 없음, Sonic보다 2–10% 빠름). 전체 이득은 step graph·K 선택에서 나오고, S4는 exact이면서 graph에 들어가는 것이 핵심 |
 | SonicSampler(2026)가 더 빠르지 않나? | 공식 코드를 3090에서 같은 입력·같은 timer로 돌렸다: S4가 2.4–4.6배 빠름(노이즈 재생성 포함). 단 Sonic은 3090이 공식 지원 밖(sm90 표 차용, PDL 끔)이고 top-k/top-p·grammar까지 하는 범용 파이프라인. 또 target을 상위 128개로 잘라 T=1 전체 vocab에서는 exact가 아님(ShareGPT 평균 4.2% 확률 질량 손실). PROGRESS §5.14 |
 | Wagner et al.(2024)와 무엇이 다른가? | 그들은 exact지만 확률을 입력받아 softmax가 그대로 남고(우리 측정상 검증 시간의 75–84%), logits에서 하는 sigmoid 변형은 근사. S4는 online LSE merge로 exact이면서 확률 텐서를 없앰. 공식 코드를 3090에서 같은 입력으로 돌림: S4가 지연 15–18배·GPU 시간 17–19배 빠르고 수락 길이는 통계적으로 같음. Wagner는 B=1 전용(내부 sync → CUDA Graph 불가)이고, 이 조건에선 그들이 기준으로 쓴 HF 구현보다도 느렸음(논문 6–13% 개선은 A100·다른 vocab 조건). PROGRESS §5.15 |
 | step 전체 CUDA Graph는 새로운가? | 아니다. TensorRT-LLM·µSmith가 이미 쓴다. 우리 기여는 연구에서 가장 많이 쓰는 HF 경로에 batch>1·동기화 0으로 적용하고 손해(GPU 81% 대기)를 정량화한 것 |

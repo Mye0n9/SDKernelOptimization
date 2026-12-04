@@ -673,7 +673,80 @@ def f16_wagner():
 
 
 
+def f17_vs_ar():
+    import statistics as st
+    fg = R / "framework_gaps"
+
+    def load(pat):
+        out = []
+        for q in glob.glob(str(fg / pat)):
+            out += rows(q)
+        return out
+    r15 = load("*/x9_baselines_n10.csv")
+    r7 = load("*/x9_baselines_0.5b-7b_*_n10.csv")
+    rs = load("*/x9_sonic_n10.csv")
+    if not (r15 and r7 and rs):
+        print("x9 결과 없음 → F17 건너뜀")
+        return
+
+    def paired(rr, B, num, den):
+        w = {(r["label"], r["session"]): float(r["wall_s"]) for r in rr if int(r["B"]) == B}
+        x = [w[(den, s)] / w[(num, s)] for (l, s) in w if l == num and (den, s) in w]
+        return st.mean(x), st.stdev(x)
+    fig, (a, b) = plt.subplots(1, 2, figsize=(12, 4.2), gridspec_kw={"wspace": 0.25, "width_ratios": [1.1, 1]})
+    groups = [("0.5B->1.5B\nB=1", r15, 1, "graph-K2-S4", "K=2"), ("0.5B->1.5B\nB=64", r15, 64, "graph-K2-S4", "K=2"),
+              ("0.5B->7B\nB=1", r7, 1, "graph-K4-S4", "K=4"), ("0.5B->7B\nB=64", r7, 64, "graph-K2-S4", "K=2")]
+    x = np.arange(len(groups))
+    ours = [paired(rr, B, lab, "AR-graph") for _, rr, B, lab, _ in groups]
+    arhf = [paired(rr, B, "AR-HF", "AR-graph") for _, rr, B, _, _ in groups]
+    bo = a.bar(x + 0.18, [m for m, _ in ours], 0.36, yerr=[e for _, e in ours], capsize=3, color=C["s4"],
+               label="our SD (step graph + S4, best K)")
+    a.bar(x - 0.18, [m for m, _ in arhf], 0.36, yerr=[e for _, e in arhf], capsize=3, color=BASE, label="target only, HF generate")
+    hf = paired(r15, 1, "HF", "AR-graph")
+    a.scatter([0 - 0.18], [hf[0]], marker="v", color=BASE_DARK, zorder=3, label=f"HF assisted SD ({hf[0]:.2f}x)")
+    for i, ((m, e), (_, _, _, _, k)) in enumerate(zip(ours, groups)):
+        a.annotate(f"{m:.2f}x\n{k}", (x[i] + 0.18, m + e), xytext=(0, 3), textcoords="offset points", ha="center", fontsize=8,
+                   color=C["s4"])
+    a.axhline(1.0, color=TEXT2, lw=1, ls="--")
+    a.text(1.45, 1.02, "target only, CUDA Graph = 1", fontsize=7.5, color=TEXT2, ha="center", va="bottom")
+    a.set_xticks(x, [g[0] for g in groups], fontsize=8.5)
+    a.set_ylabel("speedup vs target-only decoding (CUDA Graph)")
+    a.set_ylim(0, 1.95)
+    a.set_title("Is SD faster than not using SD? (128 tokens, n=10)", fontsize=9.5)
+    a.legend(fontsize=7.3, loc="upper left")
+    items = [("Wagner\nK=2", r15, 1, "dyn-K2-Wagner", "dyn-K2-S4", "#9b8fd6"),
+             ("Wagner\nK=8", r15, 1, "dyn-K8-Wagner", "dyn-K8-S4", "#9b8fd6"),
+             ("HF\nK=2", r15, 1, "dyn-K2-HFspec", "dyn-K2-S4", BASE),
+             ("FI\nK=2", r15, 1, "dyn-K2-FI", "dyn-K2-S4", BASE_DARK),
+             ("Sonic\nB1 K2", rs, 1, "graph-K2-Sonic", "graph-K2-S4", "#c9c1ee"),
+             ("Sonic\nB1 K8", rs, 1, "graph-K8-Sonic", "graph-K8-S4", "#c9c1ee"),
+             ("Sonic\nB64 K2", rs, 64, "graph-K2-Sonic", "graph-K2-S4", "#c9c1ee"),
+             ("Sonic\nB64 K8", rs, 64, "graph-K8-Sonic", "graph-K8-S4", "#c9c1ee")]
+    xs = np.arange(len(items))
+    v = [paired(rr, B, den, num) for _, rr, B, num, den, _ in items]  # 세션별 (그 구현 시간 / S4 시간)의 평균
+    b.bar(xs, [m for m, _ in v], 0.6, yerr=[e for _, e in v], capsize=3, color=[it[5] for it in items])
+    for i, (m, e) in enumerate(v):
+        b.annotate(f"{m:.2f}", (i, m + e), xytext=(0, 2), textcoords="offset points", ha="center", fontsize=7.5)
+    b.axhline(1.0, color=C["s4"], lw=1.2)
+    b.text(7.4, 0.62, "S4 = 1 (same loop)", fontsize=7.5, color=C["s4"], ha="right")
+    b.axvline(3.5, color=GRID, lw=1)
+    b.text(1.5, 1.55, "dynamic loop (no graph), B=1", ha="center", fontsize=8, color=TEXT2)
+    b.text(5.5, 1.55, "step-graph loop", ha="center", fontsize=8, color=TEXT2)
+    b.set_xticks(xs, [it[0] for it in items], fontsize=7.5)
+    b.set_ylim(0.6, 1.65)
+    b.set_ylabel("end-to-end time / S4 time (paired sessions)")
+    b.set_title("Swapping only the verifier: end-to-end effect (0.5B->1.5B)", fontsize=9.5)
+    fig.suptitle("End-to-end: SD pays off only for the 7B target at B=1; verifier choice moves end-to-end time by a few %",
+                 x=0.06, ha="left", fontsize=11, weight="bold", y=1.03)
+    save(fig, "f17_vs_ar", y=-0.05, note="RTX 3090, ShareGPT, T=1, 128 new tokens, 10 sessions with different prompts; "
+         "bars = mean of per-session paired ratios, error bars = std. Target-only CUDA Graph = bench.decode_graph.ARDecoder "
+         "(same StaticCache, 1 token per replay). HF assisted generation refuses the 7B/0.5B pair (vocab 152064 vs 151936). "
+         "7B B=64 target-only and SD ran as separate jobs (memory), same prompts and seeds. Sonic runs in its own env "
+         "(torch 2.9.1); S4 and target-only re-measured there agree within 1-3%. Sources: results/framework_gaps/*/x9_*_n10.csv")
+
+
 if __name__ == "__main__":
+    f17_vs_ar()
     f16_wagner()
     f13_datasets()
     f14_kselect()

@@ -123,7 +123,7 @@ def run():
                  "softmax+flashinfer": (lambda i: fi[i](), [(i,) for i in range(N_REQ)])}
         if hf is not None:
             def hf_call(i_ids, dl, k, tl, eos, mm):
-                return hf(i_ids, dl, k, tl, eos)
+                return hf(i_ids, dl, k, tl)  # transformers v5: 5번째 인자는 assistant_ensemble_weight → 넘기면 항상 수락
             impls["hf _speculative_sampling"] = (hf_call, wag_args)
         for impl, (fn, al) in impls.items():
             ms = latency(fn, al)
