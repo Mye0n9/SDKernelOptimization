@@ -1,7 +1,7 @@
 """발표용 개념도 (11/30): speculative decoding 개요, 기존 loop의 순차적인 부분, 세 가지 개선의 전후.
 
 python figures/src/fig_concepts_1130.py   → figures/out/c1130_*.png / .pdf
-수치는 측정값(PROGRESS §5.8–5.10)에서 옮겼다. 그림 글자는 영어(서버에 한글 글꼴 없음).
+수치는 측정값에서 옮겼다(12/04: n=10 측정 PROGRESS §5.12 x6_ablation_parts_n10·x5_e2e_n10으로 갱신). 그림 글자는 영어(서버에 한글 글꼴 없음).
 """
 from __future__ import annotations
 
@@ -89,11 +89,11 @@ def c2_sequential():
     fig = plt.figure(figsize=(11.5, 6.2))
     ax = fig.add_axes([0.0, 0.42, 1.0, 0.55])
     blank(ax, -3.5, 240, -0.4, 4.2)
-    ax.text(-3.5, 4.15, "Baseline loop (HF-style, K=8, B=1): one step = 234 ms, but the GPU computes only 45 ms of it",
+    ax.text(-3.5, 4.15, "Baseline loop (HF-style, K=8, B=1): one step = 180 ms, but the GPU computes only 47 ms of it",
             fontsize=11.5, weight="bold", color=TEXT, va="top")
-    # GPU 행: draft 8개 + target + verify, 사이사이 idle (측정: draft 35.8, target 8.9, verify 0.19, idle 189.2 ms)
-    segs = [("draft", 35.8 / 8, DRAFT)] * 8 + [("target", 8.9, TARGET), ("verify", 0.6, VERIFY)]
-    idle_each = 189.2 / len(segs)
+    # GPU 행: draft 8개 + target + verify, 사이사이 idle (n=10 측정 x6_ablation_parts_n10: draft 37.5, target 9.3, verify 0.19, idle 132.9 ms)
+    segs = [("draft", 37.5 / 8, DRAFT)] * 8 + [("target", 9.3, TARGET), ("verify", 0.6, VERIFY)]
+    idle_each = 132.9 / len(segs)
     x = 0
     ax.text(-0.5, 2.35, "GPU", ha="right", va="center", fontsize=9.5, weight="bold", color=TEXT)
     ax.text(-0.5, 1.15, "CPU", ha="right", va="center", fontsize=9.5, weight="bold", color=TEXT)
@@ -114,7 +114,7 @@ def c2_sequential():
         ax.plot([t, t], [0.85, 1.45], color="#9a9a9a", lw=0.6)
     ax.text(x / 2, 0.45, "CPU launches ~11,000 kernels one by one (1,459 per generated token) and syncs 6-7 times per token",
             ha="center", fontsize=8.8, color=TEXT2)
-    ax.annotate("GPU idle (waiting for CPU): 189 ms = 81%", (60, 2.0), xytext=(60, 3.55), fontsize=9, color=TEXT, ha="center",
+    ax.annotate("GPU idle (waiting for CPU): 133 ms = 74%", (45, 2.0), xytext=(45, 3.55), fontsize=9, color=TEXT, ha="center",
                 arrowprops=dict(arrowstyle="-", color=TEXT2, lw=0.8))
     ax.text(x + 2, 2.35, f"{x:.0f} ms", va="center", fontsize=9, color=TEXT)
     # 아래: 세 가지 순차적인 부분
@@ -128,7 +128,7 @@ def c2_sequential():
          ["softmax writes FP32 p, q for all 2K+1 rows,", "then the sampler reads them back:", "accept loop -> first rejection -> residual scan",
           "-> fixed by: Logits-Fused kernel (S4)"]),
         ("Wasted sequential work: K", ACC,
-         ["with K=8 only ~2.9 drafts are accepted:", "61% of the sequential draft forwards", "are thrown away every step",
+         ["with K=8 only ~2.8 drafts are accepted:", "65% of the sequential draft forwards", "are thrown away every step",
           "-> fixed by: choosing K (K=2)"]),
     ]
     for i, (title, c, lines) in enumerate(cards):
@@ -148,14 +148,14 @@ def c3_fixes():
     ax = fig.add_axes([0.0, 0.66, 1.0, 0.33])
     blank(ax, -40, 250, -0.2, 5)
     ax.text(-40, 4.9, "(a) Whole-step CUDA Graph: launch the step once, GPU stays busy", fontsize=11.5, weight="bold", color=TEXT, va="top")
-    for y, lab, wall, busy in ((3.0, "before (B=1, K=8)", 234, 45), (1.2, "after", 41, 41)):
+    for y, lab, wall, busy in ((3.0, "before (B=1, K=8)", 180, 47), (1.2, "after", 41, 41)):
         ax.text(-2, y + 0.35, lab, ha="right", va="center", fontsize=9, color=TEXT)
         ax.add_patch(plt.Rectangle((0, y), wall, 0.7, fc=IDLE if wall != busy else VERIFY, ec=SURF))
         if wall != busy:
             n = 10
             for i in range(n):
                 ax.add_patch(plt.Rectangle((i * wall / n + wall / n - busy / n, y), busy / n, 0.7, fc=VERIFY, ec=SURF, lw=0.4))
-        ax.text(wall + 3, y + 0.35, f"{wall} ms" + ("  (GPU busy 45 ms)" if wall != busy else "  = 5.7x faster step"),
+        ax.text(wall + 3, y + 0.35, f"{wall} ms" + ("  (GPU busy 47 ms)" if wall != busy else "  = 4.4x faster step"),
                 va="center", fontsize=9, color=TEXT)
     ax.text(0, 0.35, "CPU: 1,459 kernel launches + 6.6 syncs per token  ->  0.8 launches + 0 syncs per token "
             "(all state updates stay on the GPU)", fontsize=8.8, color=TEXT2)
@@ -171,7 +171,7 @@ def c3_fixes():
     box(ax, 18.6, 6.2, 2.4, 1.4, "tokens", "#f2f2f2", fs=8.5)
     for x0, x1 in ((3.2, 4.2), (7.6, 8.6), (13.0, 14.0), (17.6, 18.6)):
         arrow(ax, x0, 6.9, x1, 6.9)
-    ax.text(21.6, 6.9, "4.48 ms, DRAM 3,575 MiB\n(B=64, K=8)", va="center", fontsize=9, color=TEXT)
+    ax.text(21.6, 6.9, "4.47 ms, DRAM 3,575 MiB\n(B=64, K=8, in the loop)", va="center", fontsize=9, color=TEXT)
     ax.text(0, 4.6, "after", fontsize=9.5, weight="bold", color=OURS)
     box(ax, 0, 2.6, 3.2, 1.4, "logits (bf16)\n[B, 2K+1, V]", "#f2f2f2", fs=8.5)
     box(ax, 4.2, 2.6, 12.8, 1.4, "1 fused kernel: chunked online softmax (max, sum-exp)\n-> log-domain accept -> sample only row j",
@@ -179,7 +179,7 @@ def c3_fixes():
     box(ax, 18.6, 2.6, 2.4, 1.4, "tokens", "#f2f2f2", fs=8.5)
     arrow(ax, 3.2, 3.3, 4.2, 3.3)
     arrow(ax, 17.0, 3.3, 18.6, 3.3)
-    ax.text(21.6, 3.3, "0.49 ms (9.1x), DRAM 371 MiB\n0 extra memory", va="center", fontsize=9, color=TEXT, weight="bold")
+    ax.text(21.6, 3.3, "0.45 ms (9.9x), DRAM 371 MiB\n0 extra memory", va="center", fontsize=9, color=TEXT, weight="bold")
     ax.text(0, 1.2, "Small B: the probability-input kernel also splits the one rejected row across many blocks "
             "(Split-Lazy, S3): FlashInfer uses 1 of 82 SMs at B=1 (96 µs) vs S3 50% SM active (10.5 µs).",
             fontsize=8.8, color=TEXT2)
@@ -187,18 +187,78 @@ def c3_fixes():
     ax = fig.add_axes([0.0, 0.0, 1.0, 0.29])
     blank(ax, 0, 30, 0, 10)
     ax.text(0, 9.8, "(c) Choosing K: stop paying for drafts that get rejected", fontsize=11.5, weight="bold", color=TEXT, va="top")
-    for y, K, acc, lab in ((6.2, 8, 2.9, "K=8"), (2.6, 2, 1.3, "K=2")):
+    for y, K, acc, lab in ((6.2, 8, 2.8, "K=8"), (2.6, 2, 1.35, "K=2")):
         ax.text(0, y + 0.7, lab, fontsize=10, weight="bold", color=TEXT, va="center")
         for i in range(K):
             ok = i < int(round(acc))
             box(ax, 1.6 + i * 1.5, y, 1.3, 1.4, "acc" if ok else "waste", ACC if ok else "#d9d9d9",
                 tc=SURF if ok else TEXT2, fs=8)
-        ax.text(1.6 + K * 1.5 + 0.4, y + 0.7, f"avg accepted {acc}  ->  {acc + 1:.1f} tokens / step", va="center", fontsize=9, color=TEXT)
-    ax.text(21.5, 6.9, "graph loop, B=1:  97 tokens/s", va="center", fontsize=9.5, color=TEXT)
-    ax.text(21.5, 3.3, "graph loop, B=1:  148 tokens/s (1.5x)", va="center", fontsize=9.5, color=OURS, weight="bold")
+        ax.text(1.6 + K * 1.5 + 0.4, y + 0.7, f"avg accepted {acc}  ->  {acc + 1:.2g} tokens / step", va="center", fontsize=9, color=TEXT)
+    ax.text(21.5, 6.9, "graph loop, B=1:  80 tokens/s (1.63 s / 128 tok)", va="center", fontsize=9.5, color=TEXT)
+    ax.text(21.5, 3.3, "graph loop, B=1:  127 tokens/s (1.01 s, 1.6x)", va="center", fontsize=9.5, color=OURS, weight="bold")
     ax.text(0, 1.0, "Acceptance follows alpha(1 - alpha^K)/(1 - alpha) with alpha = 0.77: shorter K loses few accepted tokens "
-            "but saves many draft forwards.", fontsize=8.8, color=TEXT2)
+            "but saves many draft forwards. (n=10 sessions, ShareGPT, graph + S4)", fontsize=8.8, color=TEXT2)
     save(fig, "c3_three_fixes")
+
+
+def _table(ax, x0, y_top, widths, header, rows, row_h=1.0, head_h=1.1, fs=8.6, hl=None, colors=None):
+    """간단한 표: header는 회색 띠, hl 행 번호는 파란 테두리(우리 방법). colors[(r, c)] = 글자 색."""
+    x = x0
+    for w, h in zip(widths, header):
+        ax.add_patch(plt.Rectangle((x, y_top - head_h), w, head_h, fc="#efefef", ec=SURF, lw=1.5))
+        ax.text(x + 0.15, y_top - head_h / 2, h, va="center", fontsize=fs, weight="bold", color=TEXT)
+        x += w
+    y = y_top - head_h
+    for i, row in enumerate(rows):
+        y -= row_h
+        x = x0
+        if hl is not None and i in hl:
+            ax.add_patch(plt.Rectangle((x0, y), sum(widths), row_h, fc="#eaf2fc", ec=OURS, lw=1.4))
+        else:
+            ax.plot([x0, x0 + sum(widths)], [y, y], color=LINE, lw=0.6)
+        for j, (w, t) in enumerate(zip(widths, row)):
+            c = (colors or {}).get((i, j), TEXT)
+            ax.text(x + 0.15, y + row_h / 2, t, va="center", fontsize=fs, color=c,
+                    weight="bold" if (hl is not None and i in hl) or j == 0 else None)
+            x += w
+    return y
+
+
+def c4_related():
+    """관련 연구 비교 표 (PROGRESS §5.14–5.16, 3090 같은 조건 재측정)."""
+    fig = plt.figure(figsize=(13, 5.8))
+    ax = fig.add_axes([0, 0, 1, 1])
+    blank(ax, 0, 40, 5.6, 24)
+    ax.text(0.2, 23.6, "Related work: where our method sits", fontsize=13, weight="bold", color=TEXT, va="top")
+    ax.text(0.2, 22.1, "(a) Verification kernels (same RTX 3090, same dumped Qwen2.5 logits, re-measured from official code)",
+            fontsize=10.5, weight="bold", color=TEXT, va="top")
+    Y, N = "yes", "no"
+    widths = [7.4, 6.2, 5.4, 4.4, 4.0, 6.2, 6.0]
+    header = ["method", "exact (T=1, full V)", "input", "CUDA Graph", "batch > 1", "kernel time vs S4", "end-to-end vs S4*"]
+    rows = [["HF _speculative_sampling", Y, "logits -> softmax", "no (.item)", "no", "6.4x slower (GPU)", "0.98 (same)"],
+            ["Wagner et al. 2024", Y, "fp32 logits -> softmax", "no (sync)", "no", "15-18x slower", "0.98 (same)"],
+            ["FlashInfer chain sampling", Y, "FP32 probabilities", Y, Y, "5.6-9.9x slower", "0.99-1.02"],
+            ["SonicSampler 2026", "no: top-128 (4.2% mass)", "logits + draft probs", Y, Y, "2.4-4.6x slower", "1.02-1.10"],
+            ["S4 Logits-Fused (ours)", Y, "bf16 logits", Y, Y, "-", "-"]]
+    col = {}
+    for i, r in enumerate(rows):
+        for j, t in enumerate(r):
+            if t.startswith("no"):
+                col[(i, j)] = REJ
+            elif t == Y:
+                col[(i, j)] = ACC
+    y = _table(ax, 0.2, 21.0, widths, header, rows, hl={4}, colors=col)
+    ax.text(0.2, y - 0.6, "* end-to-end time ratio (other / S4) in the same decoding loop, 0.5B->1.5B, 10 paired sessions: HF/Wagner in the "
+            "dynamic loop\n(they cannot be graph-captured), FlashInfer/Sonic in the step-graph loop. Kernel gains shrink to a few % end to end.",
+            fontsize=8, color=TEXT2, va="top")
+    ax.text(0.2, y - 2.6, "(b) Step execution and configuration (system level)", fontsize=10.5, weight="bold", color=TEXT, va="top")
+    widths2 = [9.8, 14.0, 15.8]
+    header2 = ["work", "what they do", "relation to us"]
+    rows2 = [["uSmith 2026, TensorRT-LLM", "whole serving step in one CUDA Graph", "idea exists; we bring it to the HF research loop (B>1, 0 syncs)"],
+             ["SmartSpec, SpecSearch, MineDraft", "choose K / whether to speculate per load", "we apply it; our K=2-3 on 3 datasets agrees with them"],
+             ["Lossless but Not Free 2026", "dissects SD on consumer HW (MPS, B=1)", "same finding (overhead dominates) on CUDA, batch > 1"]]
+    _table(ax, 0.2, y - 3.7, widths2, header2, rows2)
+    save(fig, "c4_related")
 
 
 if __name__ == "__main__":
@@ -206,3 +266,4 @@ if __name__ == "__main__":
     c1_overview()
     c2_sequential()
     c3_fixes()
+    c4_related()
