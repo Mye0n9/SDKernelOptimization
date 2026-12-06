@@ -70,10 +70,24 @@ class Verify:
         self.name, self.B, self.K = name, B, K
         self.fi_seed = torch.tensor([seed], dtype=torch.int64, device="cuda")
         self.fi_off = torch.zeros(1, dtype=torch.int64, device="cuda")
+        if name == "vllm-main":  # vLLM main rejection_sample의 고정 입력 (bench/vllm_main_compare.VllmMain과 같은 배치)
+            R, dev = K + 1, "cuda"
+            self.vm_ds = torch.zeros(B, R, dtype=torch.int64, device=dev)  # draft 토큰 i는 [b, i+1] (vLLM 규칙)
+            self.vm_cu = torch.arange(0, B * R + 1, R, dtype=torch.int32, device=dev)
+            self.vm_pos = torch.arange(B * R, dtype=torch.int64, device=dev)
+            self.vm_idx = torch.arange(B, dtype=torch.int32, device=dev)
+            self.vm_eidx = self.vm_idx.repeat_interleave(R)
+            self.vm_elpos = torch.arange(R, dtype=torch.int32, device=dev).repeat(B)
+            self.vm_temp = torch.ones(B, dtype=torch.float32, device=dev)
+            self.vm_seed = torch.zeros(B, dtype=torch.int64, device=dev)
+            self.vm_ar = torch.arange(R, device=dev)
+            self.reset(seed)
 
     def reset(self, seed: int):
         self.fi_seed.fill_(seed)
         self.fi_off.zero_()
+        if self.name == "vllm-main":  # 요청마다 다른 seed. step마다 B씩 늘려(graph 안 in-place) 같은 (seed, pos)를 다시 쓰지 않는다
+            self.vm_seed.copy_(torch.arange(self.B, device="cuda") + seed * (1 << 24))
 
     def __call__(self, cand, d, t):
         from specsamp import kernels
@@ -90,6 +104,16 @@ class Verify:
                 q, cand.int(), torch.softmax(t.float(), -1), seed=self.fi_seed, offset=self.fi_off)[0]
             self.fi_off.add_(B * (K + 1))
             return out
+        if n == "vllm-main":  # vLLM main(b338d20) logits 기반 검증. CPU 동기화 없음 → graph 가능. logits를 그대로(bf16) 넘긴다
+            from specsamp.vllm_main.draft_logits import DraftLogitsCache
+            from specsamp.vllm_main.rejection_sampler_utils import rejection_sample
+            V = t.shape[-1]
+            self.vm_ds[:, 1:].copy_(cand)
+            self.vm_seed.add_(B)
+            sampled, num = rejection_sample(t.reshape(B * (K + 1), V), DraftLogitsCache(d), self.vm_ds.view(-1),
+                                            self.vm_cu, self.vm_pos, self.vm_idx, self.vm_eidx, self.vm_elpos,
+                                            self.vm_temp, self.vm_seed, K)
+            return torch.where(self.vm_ar[None] < num[:, None].long(), sampled, -1)  # num = 수락 + 1
         ua = torch.rand(B, K, device=cand.device)
         us = torch.rand(B, device=cand.device)
         if n == "s4":

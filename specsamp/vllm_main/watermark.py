@@ -509,7 +509,9 @@ def draft_watermarking_mask(
 @triton.jit
 def _mulhilo32(multiplier: tl.constexpr, value):
     high = tl_math.umulhi(multiplier, value)
-    low = tl.mul(multiplier, value, sanitize_overflow=False)
+    # vLLM main: tl.mul(multiplier, value, sanitize_overflow=False). Triton 3.4에는 tl.mul이 없다.
+    # 디버그 모드가 아니면 `*`도 overflow 검사를 하지 않으므로 같은 연산이다.
+    low = multiplier * value
     return high, low
 
 
