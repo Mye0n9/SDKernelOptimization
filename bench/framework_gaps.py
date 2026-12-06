@@ -443,10 +443,13 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
             cfgs = ([("HF", "hf", "model", 8, None), ("HF+Wagner", "hf-wagner", "model", 8, None),
                      ("HF+S4", "hf-s4", "model", 8, None)] if B == 1 else [("dyn-K8-FI", "dynamic", "model", 8, "softmax+flashinfer")]) + [
                 ("graph-K2-FI", "graph", "model", 2, "softmax+flashinfer"), ("graph-K2-S4", "graph", "model", 2, "s4")]
+        elif cfgset == "vllmmain":  # hfswap의 graph 행(K=2 FI·S4)과 같은 조건에 vLLM main 검증 추가. K=8도(검증 비중이 큼)
+            cfgs = [(f"graph-K{K}-{t}", "graph", "model", K, s) for K in (2, 8)
+                    for t, s in (("FI", "softmax+flashinfer"), ("S4", "s4"), ("vLLM", "vllm-main"))]
         elif cfgset == "sonic":  # envs/sonic에서 실행(FlashInfer 없음): Sonic vs S4를 같은 graph loop에, AR-graph 기준
             cfgs = ([("HF", "hf", "model", 8, None)] if B == 1 else []) + [("AR-graph", "ar-graph", None, 0, None)] + [
                 (f"graph-K{K}-{t}", "graph", "model", K, s) for K in (2, 8) for t, s in (("S4", "s4"), ("Sonic", "sonic"))]
-        if cfgset in ("kselect", "ngram", "baselines", "sonic", "hfswap", "pair7b"):
+        if cfgset in ("kselect", "ngram", "baselines", "sonic", "hfswap", "pair7b", "vllmmain"):
             pass
         elif ablation:  # 2(loop) × 2(검증) × 2(K) 전체 조합 + HF 공식(B=1)
             cfgs = ([("HF", "hf", "model", 8, None)] if B == 1 else []) + [
@@ -528,6 +531,8 @@ def e2e(N=128, sessions=5, pair="0.5b-1.5b", Bs=(1, 64), k_tag="graph_k_v1_", ng
         base_label = "HF" if B == 1 else "dyn-K8-FI"
         labels = list(dict.fromkeys(r["label"] for r in rows if r["B"] == B))
         for lab in labels:
+            if cfgset == "vllmmain":  # 같은 K의 FlashInfer 대비 (같은 세션 짝)
+                base_label = lab.rsplit("-", 1)[0] + "-FI"
             rs = [r for r in rows if r["B"] == B and r["label"] == lab]
             xs = [b["wall_s"] / r["wall_s"] for r in rs for b in rows
                   if b["B"] == B and b["label"] == base_label and b["session"] == r["session"]]
@@ -708,7 +713,7 @@ def main():
     ap.add_argument("--Bs", type=int, nargs="+", default=[1, 64])
     ap.add_argument("--only", default=None, choices=["ar", "sd"])
     ap.add_argument("--dataset", default="sharegpt", choices=["sharegpt", "humaneval", "gsm8k"])
-    ap.add_argument("--cfgset", default=None, choices=["ablation", "kselect", "ngram", "baselines", "sonic", "hfswap", "pair7b"])
+    ap.add_argument("--cfgset", default=None, choices=["ablation", "kselect", "ngram", "baselines", "sonic", "hfswap", "pair7b", "vllmmain"])
     a = ap.parse_args()
     if a.mode == "mem":
         mem()
@@ -720,7 +725,7 @@ def main():
         hf()
     elif a.mode == "e2e":
         e2e(sessions=a.n or 5, out_name="x5_e2e" + a.suffix)
-    elif a.mode == "ablation" and a.cfgset in ("baselines", "sonic", "hfswap", "pair7b"):  # SD 없는 기준 + 외부 검증 구현을 loop에
+    elif a.mode == "ablation" and a.cfgset in ("baselines", "sonic", "hfswap", "pair7b", "vllmmain"):  # SD 없는 기준 + 외부 검증 구현을 loop에
         tag = "" if a.pair == "0.5b-1.5b" else f"_{a.pair}"
         e2e(sessions=a.n or 5, ablation=True, cfgset=a.cfgset, dataset=a.dataset, pair=a.pair, Bs=tuple(a.Bs), only=a.only,
             out_name=("" if a.dataset == "sharegpt" else f"data_{a.dataset}/") + f"x9_{a.cfgset}{tag}" + a.suffix)
