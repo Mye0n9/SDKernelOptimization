@@ -1,93 +1,123 @@
-# SDKernelOptimization
+# S4: Logits-Fused Verification for Speculative Decoding
 
-Exact chain speculative sampling 검증 단계(logits → tokens)의 CUDA 최적화.
-draft 후보 K개를 target 분포로 수락/거부하고 보정·bonus 토큰을 뽑는 sampler를, 기존 구현(FlashInfer, vLLM)보다
-빠르게 만드는 것이 목표다. 설계와 배경은 [design/proposal/proposal_final.md](design/proposal/proposal_final.md).
-진행 상황, 결과, 새 서버로 옮기는 방법은 [PROGRESS.md](PROGRESS.md)에 정리한다.
+A CUDA kernel for the verification step of exact (chain) speculative decoding. It reads draft and target **logits** directly,
+decides acceptance, and samples the correction or bonus token in **two small kernel launches**. It never builds FP32 probability tensors.
 
-## 기법 (키워드 이름)
+The output distribution is the same as standard speculative sampling (Leviathan et al., 2023): accept candidate `x` if
+`u < p(x)/q(x)`, otherwise sample from `max(p − q, 0)`.
 
-| 키워드 | 내부 id | 핵심 |
+## How it works
+
+`csrc/s4/s4.cu`. The main kernel has grid = B × (2K+1) rows × G tiles per row:
+
+1. **Online softmax per tile.** Each block reads one tile of one logit row and writes its partial `(max, Σexp)`.
+   For small B, G splits each row so that the grid fills the GPU (B = 1 on RTX 3090: 17 rows × 4 tiles = 68 blocks; tiles stay ≥ 32K elements, chosen by the tile sweep in `bench/sweep.py`).
+2. **Merge and accept.** The last block of each request merges the partials into the row LSE (Milakov & Gimelshein, 2018).
+   It then tests acceptance in log space, `u < exp(log p(x) − log q(x))`, using one warp ballot for the K positions.
+3. **Lazy correction.** Only at the first rejected position, `max(p − q, 0)` is recomputed from logits and the token is
+   drawn by inverse-CDF sampling. If every candidate is accepted, the bonus token is drawn from `p_K` instead.
+   By default a second kernel splits the row into G′ chunks: G′ blocks sum their chunk's weight, and the last block picks
+   the chunk and scans only inside it (`resample_split`, auto: B·G′ ≈ 4 × #SM). `resample_split=0` keeps the original
+   single-block version (one launch, two passes over the row with early exit).
+
+Properties:
+- No CPU synchronization, so the kernel can be captured in a CUDA Graph.
+- Random numbers come from in-kernel Philox, or from explicit uniforms when comparing against the FP64 reference.
+
+## Results (RTX 3090, Qwen2.5-0.5B → 1.5B, V = 151,936, K = 8)
+
+### Verification time per call
+
+| B | Softmax + FlashInfer | vLLM main | S4 |
+|---|---|---|---|
+| 1 | 175–185 µs | 15.1–21.8 µs | 13.1–14.6 µs |
+| 4 | 328–334 µs | 45.8–46.6 µs | 38.6–40.4 µs |
+| 16 | 1,143–1,152 µs | 131.5–135.6 µs | 120.5–121.9 µs |
+| 64 | 4,420–4,435 µs | 471.5–482.6 µs | 428.5–433.0 µs |
+
+- Inputs are real logits from 3 datasets (ranges). Each call is timed by CUDA Graph replay (`results/kernel/b26/kernel.csv`).
+- S4 is 8–14× faster than softmax + FlashInfer and 8–49% faster than vLLM main (logits-based, Triton) at every B.
+  The 0.5B → 7B pair gives the same picture (`results/kernel/b26/kernel_0.5b-7b.csv`).
+- Tuning (`bench/sweep.py`, `results/sweep/b26/`): block 1024, 16-byte loads, and tiles of at least 32K elements.
+  Together with the multi-block correction, this cut B = 1 from 33 µs to 13 µs.
+  Before these changes, vLLM main was up to 2.1× faster at B = 1.
+
+### Exactness
+
+- **Against the FP64 reference:** S4 matches token for token (`tests/test_s4.py`).
+- **Distribution test:** with V = 64 and n = 200k, the first-token TV distance and χ² stay within sampling noise, and the
+  mean accepted count matches theory. This holds for both S4 and vLLM main (`results/kernel/*/exact.csv`).
+
+### Extra GPU memory per verification call (B = 64, K = 8)
+
+| | Extra memory | DRAM read + write (Nsight Compute) |
 |---|---|---|
-| Baseline | s0 | FlashInfer, vLLM (logits 입력이면 PyTorch softmax를 앞에 붙임) |
-| Fused-Eager | s1 | 커널 1개, (요청, 위치)마다 block 1개. 모든 위치의 보정 분포를 미리 계산 |
-| Lazy | s2 | warp ballot으로 첫 거부 위치 j를 찾고 그 행만 읽음. 요청당 block 1개 |
-| Split-Lazy | s3 | Lazy + 거부 행을 G개 block이 나눠 읽음 (2단계 scan, last-block 병합) |
-| Logits-Fused | s4 | logits에서 바로: 구간별 online softmax → LSE 병합 → log-domain 수락 → lazy 샘플링. 확률 텐서 없음 |
-| *(one-hot)* | `*_onehot` | draft가 결정적(n-gram, prompt lookup)일 때 q 텐서 없이 동작 (draft 행을 읽지 않음) |
-| Greedy-Verify | greedy | temperature 0 검증: 행별 argmax를 G개 구간으로 나눠 계산, 첫 불일치에서 보정 |
+| Softmax + FlashInfer | 965 MiB | 2,315 + 1,259 MiB |
+| vLLM main | 0.37 MiB | 333 + 5 MiB |
+| S4 | 0.01 MiB | 354–369 + 2 MiB |
 
-결과 파일의 strategy 값은 내부 id를 쓰고, 표시할 때 `specsamp.names.label()`로 바꾼다.
-Python API는 두 이름 모두 제공한다 (`kernels.split_lazy` = `kernels.s3_multiblock`).
+Input logits are 315 MiB in both cases.
 
-## 구조
+### End-to-end decoding time
 
-```
-csrc/specsamp/        CUDA 커널 (kernels.cu, common.cuh)
-specsamp/             Python API(kernels.py), FP64 reference, 기존 구현 래퍼, vLLM sampler 이식본
-bench/                측정: percall(합성 입력), qwen_logits(실제 Qwen logits), spec_workloads(여러 SD 방식),
-                      overhead(host/GPU 분해), cross_gpu(GPU 간 비교), *.sh(Slurm 제출)
-tests/                정확성 (FP64 reference와 token 단위 대조, 분포 검사)
-figures/              그림 소스(src)와 결과(out). bash figures/make_all.sh
-results/              측정 결과 (csv/jsonl, 노드별 폴더)
-design/               제안서, 사전 분석, 환경 설정 문서
-```
+Setup: 128 new tokens per request, prefill included, whole-step CUDA Graph loop, K = 2, 10 sessions.
 
-## 환경
-
-```bash
-conda env create -f env/environment.yml      # 환경 이름: specsamp (CUDA 12.8, PyTorch 2.8)
-source env/activate.sh                       # CUDA_HOME, TORCH_CUDA_ARCH_LIST(8.6;12.0), 노드별 빌드 캐시
-bash env/fetch_third_party.sh                # Wagner 비교 대상 소스 (tests/test_baselines.py에 필요)
-python -c "from specsamp import kernels; kernels.ext()"   # CUDA 확장 JIT 빌드 (처음 한 번 수 분)
-```
-
-FlashInfer는 [results/baseline_manifest.csv](results/baseline_manifest.csv)의 버전을 쓴다(env/environment.yml 참고).
-모델과 데이터셋은 Hugging Face 캐시에 있으면 그것을, 없으면 내려받는다.
-
-## 실행
-
-정확성:
-
-```bash
-python -m pytest tests/ -q
-```
-
-측정 (Slurm). GPU 종류 이름 `RTX3090` / `RTX4090`(현재 클러스터), `A6000` / `PRO6000`(이전).
-partition·gres·제외 노드·CPU·메모리는 [env/cluster.sh](env/cluster.sh) 한곳에서 정한다. 현재 클러스터 전체 재측정은 `bash bench/rerun_all.sh submit`:
-
-```bash
-bash bench/pipeline.sh <RTX3090|RTX4090|A6000|PRO6000> <tag>          # 합성 입력: 정확성 + 오버헤드 분해 + compare + sweep
-bash bench/qwen_pipeline.sh <tag> RTX3090 RTX4090       # 실제 Qwen2.5 logits (0.5B→1.5B, 0.5B→7B)
-bash bench/spec_pipeline.sh <tag> RTX3090 RTX4090       # 여러 speculative decoding workload (아래)
-```
-
-결과 정리:
-
-```bash
-python -m bench.percall merge --tag <tag> --kind {compare,sweep}
-python -m bench.cross_gpu A6000=<tag> PRO6000=<tag>
-python -m bench.qwen_logits report A6000=a6000_v2_ PRO6000=pro6000_v2_ --tag qwen_v1_
-python -m bench.spec_workloads report RTX3090 RTX4090 --tag <tag>   # host 폴더는 GPU 이름으로 자동
-bash figures/make_all.sh
-```
-
-## Speculative decoding workload (bench/spec_workloads.py)
-
-workload = (데이터셋, draft 방식, temperature). `python -m bench.spec_workloads list`로 기본 목록을 본다.
-
-| draft 방식 | 검증 입력 | 측정 구성 |
+| | B = 1 | B = 64 |
 |---|---|---|
-| `model-<pair>` 독립 draft 모델 (Qwen2.5 0.5B/1.5B/7B, SmolLM2 135M/1.7B) | dense (cand, d, t) | 기존 구현 vs Fused-Eager / Lazy / Split-Lazy / Logits-Fused |
-| `ngram-<target>` prompt lookup decoding | one-hot (cand, t) | + 우리 커널의 one-hot 경로, vLLM NO_DRAFT_PROBS 경로 |
-| T = 0 (greedy) | target logits | vLLM greedy vs Greedy-Verify |
-| `external` (DFlash, EAGLE 등) | 직접 만든 파일 | `--external <name>=<path>` (형식은 모듈 docstring) |
+| Softmax + FlashInfer | 1.066 s | 7.420 s |
+| S4 | 1.012 s | 7.260 s |
 
-데이터셋: ShareGPT(대화), HumanEval(코드), GSM8K(수학). temperature T > 0이면 logits를 1/T배 해서 저장한다.
+- The paired per-session change is −4.2% at B = 1 (95% CI −11.7% to +3.2%) and −2.1% at B = 64 (95% CI −4.6% to +0.5%).
+- Both intervals include zero. With FlashInfer, verification is only 1–3% of a decoding step (draft and target forwards take the rest), so a 10× faster kernel barely moves the total.
+- A rerun with all three verifiers on another RTX 3090 gives the same picture (`results/e2e/b26657a94cef`), and so does the 0.5B → 7B pair (`results/e2e/b26/e2e_0.5b-7b_summary.csv`).
+- These runs used the single-block S4. The final version saves another 10–20 µs per call at B = 1, under 0.1% of a step.
 
-## 측정 방법 요약
+Sources for every number: [results/README.md](results/README.md).
 
-- 시간: CUDA Graph replay(= GPU 시간), 호출 단위 CUDA event, L2 cold(호출 전 flush) / warm 둘 다, 세션 5회,
-  세션 안 전략 순서 무작위, 기준 대비 배율은 paired bootstrap 95% CI.
-- 정확성: 같은 uniform을 넣은 FP64 reference와 token 단위 대조(CDF 경계 반올림 차이만 허용),
-  커널 내부 Philox는 분포 검사.
+## Repository layout
+
+```
+csrc/s4/            S4 CUDA kernel (s4.cu) and device utilities (common.cuh)
+specsamp/s4.py      Python API: s4_logits(cand, draft_logits, target_logits), JIT build
+specsamp/reference.py   FP64 reference sampler (correctness oracle)
+specsamp/vllm_main/     vLLM main rejection sampler, vendored from vllm-project/vllm @ b338d20 (Apache-2.0)
+bench/common.py     the three verifiers, timer, dump loader
+bench/dump.py       generate real logits inputs (Qwen2.5-0.5B draft, 1.5B target; ShareGPT, HumanEval, GSM8K)
+bench/kernel.py     exactness test and per-call kernel time
+bench/memory.py     extra peak GPU memory per call
+bench/sweep.py      tile/block/vector sweep, correction split sweep, Nsight Compute counters
+bench/decoder.py    speculative decoding loop captured as one CUDA Graph per step (HF transformers, StaticCache)
+bench/e2e.py        end-to-end decoding time with each verifier in that loop
+bench/run_all.sh    run everything
+tests/test_s4.py    S4 vs FP64 reference, Philox distribution test
+results/            measurements behind the numbers above (see results/README.md)
+legacy/             earlier project material (S1–S3 kernels, other baselines, loop studies, slides); not maintained
+```
+
+## Usage
+
+```bash
+conda env create -f env/environment.yml        # CUDA 12.8, PyTorch 2.8, transformers 5.23, FlashInfer 0.7.2
+source env/activate.sh                         # TORCH_CUDA_ARCH_LIST defaults to 8.6 (RTX 3090); set it for other GPUs
+python -m pytest tests -q                      # builds the extension on first use (a few minutes)
+bash bench/run_all.sh                          # full reproduction, about 1 h on an RTX 3090
+```
+
+Using the kernel directly:
+
+```python
+from specsamp.s4 import s4_logits
+# cand [B,K] int64 sampled from softmax(draft_logits); draft_logits [B,K,V], target_logits [B,K+1,V] (bf16 or fp32, T = 1)
+out, accepted = s4_logits(cand, draft_logits, target_logits, seed=0, offset=0)
+# out [B,K+1]: accepted candidates, then the correction/bonus token, then -1
+```
+
+Models and datasets are downloaded from the Hugging Face Hub on first use. Set `HF_HOME` to choose the cache location.
+`bench.dump` writes about 330 MB per dataset to `data/spec_workloads/`.
+
+## References
+
+- Y. Leviathan, M. Kalman, Y. Matias. Fast Inference from Transformers via Speculative Decoding. ICML 2023.
+- M. Milakov, N. Gimelshein. Online Normalizer Calculation for Softmax. arXiv:1805.02867, 2018.
+- FlashInfer `chain_speculative_sampling` v0.7.2.post1 (baseline).
+- vLLM, Model Runner V2 rejection sampler, commit b338d20 (comparison).

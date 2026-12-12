@@ -1,0 +1,7 @@
+unit,strategy,B,K,V,kernels,time_us,main_kernel,main_grid,main_block,sm_active_pct,sm_throughput_pct,dram_throughput_pct,dram_read_mib,dram_write_mib
+B,softmax+flashinfer,1,8,151936,7,254.368,"void flashinfer::ChainSpeculativeSampling<1024, 2, 2, 4, 1, float, int>(T6 *, T7",1,1024,14.509094225688765,6.4227789659076615,17.631096993332495,23.093994140625,15.810302734375
+B,softmax+flashinfer,4,8,151936,7,427.584,"void flashinfer::ChainSpeculativeSampling<1024, 2, 2, 4, 1, float, int>(T6 *, T7",4,1024,39.94627151624009,14.677215985630898,58.99661951803622,142.987060546875,76.08740234375
+B,softmax+flashinfer,64,8,151936,7,4574.24,"void at::<unnamed>::cunn_SoftMaxForward<4, float, float, float, at::<unnamed>::S",576,1024,95.73795879534086,21.309773829095107,89.92891447759628,2315.4359130859375,1259.3426513671875
+B,s4,1,8,151936,1,77.472,"void s4_logits_kernel<1024, 8, __nv_bfloat16, 0>(const long *, const T3 *, const",153,1024,18.92,7.25,8.49,5.0787353515625,0.6314697265625
+B,s4,4,8,151936,1,85.12,"void s4_logits_kernel<1024, 8, __nv_bfloat16, 0>(const long *, const T3 *, const",204,1024,40.97,16.09,32.07,21.77783203125,1.9287109375
+B,s4,64,8,151936,1,515.36,"void s4_logits_kernel<1024, 8, __nv_bfloat16, 0>(const long *, const T3 *, const",1088,1024,85.83,33.08,82.89,369.246337890625,1.988525390625

@@ -33,3 +33,11 @@ data/
 
 # server-specific symlink to $SPECSAMP_STORE (env/setup_cluster.sh)
 /data
+
+# legacy/: archived material (see legacy/README.md). Same exclusions as before, plus local-only files
+legacy/third_party/*
+!legacy/third_party/.gitkeep
+legacy/results/traces/*
+!legacy/results/traces/.gitkeep
+legacy/results/_failed_oom_*/
+legacy/figures.zip
