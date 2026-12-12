@@ -2,8 +2,8 @@
 
 검증기 입력은 모두 같다: cand [B,K] int64, d (draft logits) [B,K,V], t (target logits) [B,K+1,V], temperature 1.
   softmax+flashinfer  torch.softmax로 FP32 확률 q, p를 만들고 flashinfer.sampling.chain_speculative_sampling (기준)
-  vllm-main           vLLM main(Model Runner V2)의 logits 기반 rejection_sample (specsamp/vllm_main, Triton)
-  s4                  우리 Logits-Fused 커널 (specsamp/s4.py)
+  vllm-main           vLLM main(Model Runner V2)의 logits 기반 rejection_sample (specverify/vllm_main, Triton)
+  s4                  우리 Logits-Fused 커널 (specverify/logit_fused_verification.py)
 
 두 가지 형태로 쓴다.
   kernel_call(name, c, d, t)  인자 없는 callable. 고정 seed (커널 단독 시간, bench/kernel.py · bench/memory.py)
@@ -114,8 +114,8 @@ class VllmMain:
 
     def __call__(self, cand, d, t, copy_cand: bool = True):
         """copy_cand=False: 후보가 이미 self.ds에 들어 있다(커널 단독 측정에서 복사 kernel을 시간에 넣지 않는다)."""
-        from specsamp.vllm_main.draft_logits import DraftLogitsCache
-        from specsamp.vllm_main.rejection_sampler_utils import rejection_sample
+        from specverify.vllm_main.draft_logits import DraftLogitsCache
+        from specverify.vllm_main.rejection_sampler_utils import rejection_sample
         V = t.shape[-1]
         if copy_cand:
             self.ds[:, 1:].copy_(cand)
@@ -136,7 +136,7 @@ def kernel_call(name: str, cand, d, t, seed: int = 0):
         vm.ds[:, 1:].copy_(cand)
         return lambda: vm(cand, d, t, copy_cand=False)[0]
     if name == "s4":
-        from specsamp.s4 import s4_logits
+        from specverify.logit_fused_verification import s4_logits
         return lambda: s4_logits(cand, d, t, seed=seed, offset=0)[0]
     raise ValueError(name)
 
@@ -173,5 +173,5 @@ class Verifier:
             self.vm.seed.add_(B)
             sampled, num = self.vm(cand, d, t)
             return torch.where(self.ar[None] < num[:, None].long(), sampled, -1)
-        from specsamp.s4 import s4_logits  # uniform을 graph 안에서 torch.rand로 만든다(기본 CUDA generator)
+        from specverify.logit_fused_verification import s4_logits  # uniform을 graph 안에서 torch.rand로 만든다(기본 CUDA generator)
         return s4_logits(cand, d, t, torch.rand(B, K, device=cand.device), torch.rand(B, device=cand.device))[0]

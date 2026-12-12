@@ -8,7 +8,7 @@
 설정 (S4 커널 하나의 launch 인자)
   block  블록당 thread 수 {128, 256, 512, 1024}. phase 1(행 tile의 max·sum-exp)과 phase 4(보정 샘플링) 모두에 쓰인다
   G      행 하나를 나누는 tile 수 {1, 2, 4, 8, 16, 32}. tile 크기 = V/G. grid = B × (2K+1) × G 블록.
-         auto = SM 수 × 2 / (B × 17) (specsamp.s4.auto_lse_split, RTX 3090 B=1이면 9)
+         auto = SM 수 × 2 / (B × 17) (specverify.logit_fused_verification.auto_lse_split, RTX 3090 B=1이면 9)
   vec    16-byte vector load(bf16 8개) 여부
 time: bench.common.gtime (CUDA Graph replay, 호출당 median). 세 데이터셋 평균을 함께 기록한다.
 ncu: B ∈ {1,4,16,64}에서 기본 설정(block 1024, auto G, vec)과 sweep 최적 설정, 그리고 비교용 FI·vLLM main.
@@ -41,7 +41,7 @@ NCU_METRICS = ["gpu__time_duration.sum", "launch__grid_size", "launch__block_siz
 
 
 def s4_call(c, d, t, block, G, vec, RS=0, rblock=256):
-    from specsamp.s4 import s4_logits
+    from specverify.logit_fused_verification import s4_logits
     return lambda: s4_logits(c, d, t, seed=0, offset=0, block=block, vec=vec, lse_split=G,
                              resample_split=RS, resample_block=rblock)[0]
 
@@ -53,7 +53,7 @@ RS_BLOCKS = (128, 256, 512, 1024)
 @torch.inference_mode()
 def time_resample():
     """보정 샘플링 분할: phase 1-3은 기본(b1024, auto G, vec)으로 고정하고 G' × resample_block만 바꾼다."""
-    from specsamp.s4 import auto_resample_split, ext
+    from specverify.logit_fused_verification import auto_resample_split, ext
     ext()
     rows = []
     for name in WORKLOADS:
@@ -99,7 +99,7 @@ def report_resample():
 
 @torch.inference_mode()
 def time_all():
-    from specsamp.s4 import auto_lse_split, ext
+    from specverify.logit_fused_verification import auto_lse_split, ext
     ext()
     rows = []
     for name in WORKLOADS:
@@ -154,7 +154,7 @@ def ncu_driver(impl, B, block, G, vec):
 
 
 def ncu_all():
-    from specsamp.s4 import ext
+    from specverify.logit_fused_verification import ext
     ext()
     best, _ = best_configs(OUT / host() / "sweep.csv")
     ncu_bin = os.environ.get("NCU", "ncu")

@@ -8,7 +8,7 @@ The output distribution is the same as standard speculative sampling (Leviathan 
 
 ## How it works
 
-`csrc/s4/s4.cu`. The main kernel has grid = B × (2K+1) rows × G tiles per row:
+`kernels/logit_fused_verification/logit_fused_verification.cu`. The main kernel has grid = B × (2K+1) rows × G tiles per row:
 
 1. **Online softmax per tile.** Each block reads one tile of one logit row and writes its partial `(max, Σexp)`.
    For small B, G splits each row so that the grid fills the GPU (B = 1 on RTX 3090: 17 rows × 4 tiles = 68 blocks; tiles stay ≥ 32K elements, chosen by the tile sweep in `bench/sweep.py`).
@@ -44,7 +44,7 @@ Properties:
 
 ### Exactness
 
-- **Against the FP64 reference:** S4 matches token for token (`tests/test_s4.py`).
+- **Against the FP64 reference:** S4 matches token for token (`tests/test_logit_fused_verification.py`).
 - **Distribution test:** with V = 64 and n = 200k, the first-token TV distance and χ² stay within sampling noise, and the
   mean accepted count matches theory. This holds for both S4 and vLLM main (`results/kernel/*/exact.csv`).
 
@@ -77,21 +77,20 @@ Sources for every number: [results/README.md](results/README.md).
 ## Repository layout
 
 ```
-csrc/s4/            S4 CUDA kernel (s4.cu) and device utilities (common.cuh)
-specsamp/s4.py      Python API: s4_logits(cand, draft_logits, target_logits), JIT build
-specsamp/reference.py   FP64 reference sampler (correctness oracle)
-specsamp/vllm_main/     vLLM main rejection sampler, vendored from vllm-project/vllm @ b338d20 (Apache-2.0)
-bench/common.py     the three verifiers, timer, dump loader
-bench/dump.py       generate real logits inputs (Qwen2.5-0.5B draft, 1.5B target; ShareGPT, HumanEval, GSM8K)
-bench/kernel.py     exactness test and per-call kernel time
-bench/memory.py     extra peak GPU memory per call
-bench/sweep.py      tile/block/vector sweep, correction split sweep, Nsight Compute counters
-bench/decoder.py    speculative decoding loop captured as one CUDA Graph per step (HF transformers, StaticCache)
-bench/e2e.py        end-to-end decoding time with each verifier in that loop
-bench/run_all.sh    run everything
-tests/test_s4.py    S4 vs FP64 reference, Philox distribution test
-results/            measurements behind the numbers above (see results/README.md)
-legacy/             earlier project material (S1–S3 kernels, other baselines, loop studies, slides); not maintained
+kernels/logit_fused_verification/       CUDA kernel (logit_fused_verification.cu) and device utilities (common.cuh)
+specverify/logit_fused_verification.py  Python API: s4_logits(cand, draft_logits, target_logits), JIT build
+specverify/reference.py                 FP64 reference sampler (correctness oracle)
+specverify/vllm_main/                   vLLM main rejection sampler, vendored from vllm-project/vllm @ b338d20 (Apache-2.0)
+bench/common.py                         the three verifiers, timer, dump loader
+bench/dump.py                           real logits inputs (Qwen2.5-0.5B draft; 1.5B or 7B target; ShareGPT, HumanEval, GSM8K)
+bench/kernel.py                         exactness test and per-call kernel time
+bench/memory.py                         extra peak GPU memory per call
+bench/sweep.py                          tile/block/vector sweep, correction split sweep, Nsight Compute counters
+bench/decoder.py                        speculative decoding loop captured as one CUDA Graph per step (HF transformers, StaticCache)
+bench/e2e.py                            end-to-end decoding time with each verifier in that loop
+bench/run_all.sh                        run everything
+tests/test_logit_fused_verification.py  S4 vs FP64 reference, Philox distribution test
+results/                                measurements behind the numbers above (see results/README.md)
 ```
 
 ## Usage
@@ -106,7 +105,7 @@ bash bench/run_all.sh                          # full reproduction, about 1 h on
 Using the kernel directly:
 
 ```python
-from specsamp.s4 import s4_logits
+from specverify.logit_fused_verification import s4_logits
 # cand [B,K] int64 sampled from softmax(draft_logits); draft_logits [B,K,V], target_logits [B,K+1,V] (bf16 or fp32, T = 1)
 out, accepted = s4_logits(cand, draft_logits, target_logits, seed=0, offset=0)
 # out [B,K+1]: accepted candidates, then the correction/bonus token, then -1

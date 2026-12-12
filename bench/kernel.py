@@ -31,7 +31,7 @@ def _verify_once(impl: str, cand, d, t, seed: int):
         vm = VllmMain(*cand.shape, seed0=seed)
         sampled, num = vm(cand, d, t)
         return sampled, num.long() - 1
-    from specsamp.s4 import s4_logits
+    from specverify.logit_fused_verification import s4_logits
     out, acc = s4_logits(cand, d, t, seed=seed, offset=0)  # Philox subsequence = 요청 번호
     return out, acc.long()
 
@@ -66,7 +66,7 @@ def exact(n=200_000, V=64, k=2):
 
 @torch.inference_mode()
 def time_all(pair: str = "0.5b-1.5b"):
-    from specsamp.s4 import ext
+    from specverify.logit_fused_verification import ext
     ext()
     rows = []
     for name in workloads(pair):
