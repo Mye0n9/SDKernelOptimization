@@ -1,8 +1,5 @@
-# specsamp: n01 (RTX A6000, sm_86, driver 550 / CUDA 12.4) and
-# n03 (RTX PRO 6000, Blackwell sm_120) 에서 공통으로 쓰는 환경.
-# Blackwell은 CUDA >= 12.8이 필요하므로 cu128 계열로 통일한다.
-# driver 550(CUDA 12.4)에서는 CUDA minor version compatibility로 실행되며,
-# PTX JIT에 의존하지 않도록 extension은 sm_86/sm_120 SASS를 직접 생성한다.
+# conda env create -f env/environment.yml   →  환경 이름: specsamp
+# 측정에 쓴 버전 (RTX 3090, driver CUDA ≥ 12.8). transformers의 StaticCache API가 버전마다 달라 고정한다.
 name: specsamp
 channels:
   - nvidia/label/cuda-12.8.1
@@ -10,19 +7,17 @@ channels:
   - nodefaults
 dependencies:
   - python=3.11
-  - cuda-toolkit=12.8.1
+  - cuda-toolkit=12.8.1   # nvcc: S4 CUDA 확장 JIT 빌드, FlashInfer JIT 빌드
   - ninja
   - pip
   - pip:
       - --extra-index-url https://download.pytorch.org/whl/cu128
-      - torch==2.8.0+cu128
+      - torch==2.8.0+cu128            # Triton 3.4.0 포함 (vLLM main 커널)
+      - transformers==5.23.0
+      - accelerate==1.16.0
+      - huggingface_hub==2.4.0
+      - flashinfer-python==0.7.2.post1 # 비교 대상: chain_speculative_sampling
       - numpy
       - scipy
-      - pandas
+      - pyarrow
       - pytest
-      - nvtx
-      - transformers
-      - accelerate
-      - pyarrow  # bench.spec_workloads: HumanEval / GSM8K parquet
-      - huggingface_hub
-      - flashinfer-python==0.7.2.post1  # 비교 대상 (JIT 빌드: env/activate.sh의 LIBRARY_PATH 필요)
