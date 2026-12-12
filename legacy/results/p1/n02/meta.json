@@ -1,8 +1,0 @@
-{
-  "host": "n02",
-  "gpu": "NVIDIA RTX A6000",
-  "torch": "2.8.0+cu128",
-  "git_sha": "665f3032b07713daee021393965996f762636e2a",
-  "git_dirty": true,
-  "time": "2026-11-02T19:51:19+0900"
-}

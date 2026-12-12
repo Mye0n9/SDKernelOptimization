@@ -3,16 +3,17 @@
 Folder names are host names. All GPUs are RTX 3090. Files written by the current `bench/` scripts appear as
 `results/<experiment>/<host>/...`.
 
-The files listed below come from earlier runs of the code now in `legacy/bench/`. The measurement method is the same:
-same inputs, timer, decoding loop, and verifier calls. Rows unrelated to S4 were removed; the full originals are in
-`legacy/results/`.
+The files listed below come from earlier runs of the previous project code. The measurement method is the same:
+same inputs, timer, decoding loop, and verifier calls. Rows unrelated to S4 were removed. That code and the full
+original results are in git history: commit `9c719f6` (paths below are relative to that commit, e.g.
+`git show 9c719f6:results/sonic_compare/b09/ours.csv`).
 
 ## kernel/: per-call verification time and exactness
 
-| File | Content | Legacy source |
+| File | Content | Source (commit 9c719f6) |
 |---|---|---|
-| `b09/kernel_fi_s4.csv` | Softmax + FlashInfer vs S4, B ∈ {1,4,16,64}, K = 8, 3 datasets | `legacy/results/sonic_compare/b09/ours.csv` (`bench.sonic_compare ours`) |
-| `b28/kernel.csv`, `b26657a94cef/kernel.csv` | Softmax + FlashInfer vs vLLM main vs S4, same inputs; two machines | `legacy/results/vllm_main_compare/*/` (`bench.vllm_main_compare bench`) |
+| `b09/kernel_fi_s4.csv` | Softmax + FlashInfer vs S4, B ∈ {1,4,16,64}, K = 8, 3 datasets | `results/sonic_compare/b09/ours.csv` (`bench.sonic_compare ours`) |
+| `b28/kernel.csv`, `b26657a94cef/kernel.csv` | Softmax + FlashInfer vs vLLM main vs S4, same inputs; two machines | `results/vllm_main_compare/b26657a94cef/`; b28 is at commit 34dccea, `legacy/results/vllm_main_compare/b28/` (`bench.vllm_main_compare bench`) |
 | `b28/exact.csv`, `b26657a94cef/exact.csv` | vLLM main distribution test (V = 64, K = 2, n = 200k) | same |
 
 - `ms` is the median time per call, from 20 calls captured in one CUDA Graph.
@@ -20,19 +21,19 @@ same inputs, timer, decoding loop, and verifier calls. Rows unrelated to S4 were
 
 ## memory/: extra GPU memory and DRAM traffic per call
 
-| File | Content | Legacy source |
+| File | Content | Source (commit 9c719f6) |
 |---|---|---|
-| `b19/x3_verify_memory.csv` | Extra peak memory beyond input logits, B = 1–256, K ∈ {4, 8} | `legacy/results/framework_gaps/b19/` (`bench.framework_gaps mem`) |
+| `b19/x3_verify_memory.csv` | Extra peak memory beyond input logits, B = 1–256, K ∈ {4, 8} | `results/framework_gaps/b19/` (`bench.framework_gaps mem`) |
 | `b19/x2_ncu_summary.csv` | Nsight Compute: DRAM read/write, SM activity, grid size; B ∈ {1,4,64}, K = 8 | same (`bench.framework_gaps ncu`) |
 
 The Nsight Compute times are measured at base clock, so they are longer than the CUDA Graph times in `kernel/`.
 
 ## e2e/: end-to-end decoding time
 
-| File | Content | Legacy source |
+| File | Content | Source (commit 9c719f6) |
 |---|---|---|
-| `b06/x9_hfswap_n10*.csv` | Rows `graph-K2-FI` and `graph-K2-S4`, B ∈ {1, 64}, 10 sessions, 128 tokens | `legacy/results/framework_gaps/b06/` (`bench.framework_gaps ablation --cfgset hfswap --n 10`) |
-| `b26657a94cef/x9_vllmmain_n10_*` | FI, vLLM main and S4, K ∈ {2, 8}, B ∈ {1, 64}, 10 sessions | `legacy/results/framework_gaps/b26657a94cef/` (`--cfgset vllmmain`) |
+| `b06/x9_hfswap_n10*.csv` | Rows `graph-K2-FI` and `graph-K2-S4`, B ∈ {1, 64}, 10 sessions, 128 tokens | `results/framework_gaps/b06/` (`bench.framework_gaps ablation --cfgset hfswap --n 10`) |
+| `b26657a94cef/x9_vllmmain_n10_*` | FI, vLLM main and S4, K ∈ {2, 8}, B ∈ {1, 64}, 10 sessions | commit 34dccea, `legacy/results/framework_gaps/b26657a94cef/` (`--cfgset vllmmain`) |
 
 About these files:
 - **`b06`:** also contains HF `generate` rows (B = 1) and a dynamic-loop baseline (B = 64). These are not part of this
@@ -43,7 +44,8 @@ Numbers quoted in the top-level README:
 - **Paired change, S4 vs FI, K = 2:** computed from `b06/x9_hfswap_n10.csv` by pairing the same session.
   - B = 1: −4.2 ± 10.4%, p = 0.19
   - B = 64: −2.1 ± 3.6%, p = 0.09
-- **Verification share of a step:** from `legacy/results/framework_gaps/b28/x6_ablation_parts_n10.csv`.
+- **Verification share of a step:** from `e2e/b28/x6_ablation_parts_n10.csv` (per-part GPU time of one step in the
+  graph loop, n = 10; copied from `results/framework_gaps/b28/` at commit 9c719f6).
 
 ## Added 2026-12-12 (b26, final defaults unless noted)
 
