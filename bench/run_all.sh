@@ -22,7 +22,7 @@ has exact  && python -m bench.kernel exact
 has kernel && python -m bench.kernel time && python -m bench.kernel report
 has memory && python -m bench.memory
 has e2e    && python -m bench.e2e
-has sweep  && python -m bench.sweep time && python -m bench.sweep ncu && python -m bench.sweep report
+has sweep  && python -m bench.sweep time && python -m bench.sweep resample && python -m bench.sweep ncu && python -m bench.sweep report
 if has 7b; then
   for ds in sharegpt humaneval gsm8k; do
     [ -f "data/spec_workloads/${ds}__model-qwen0.5b-7b__T1.pt" ] || python -m bench.dump --pair 0.5b-7b --datasets "$ds"

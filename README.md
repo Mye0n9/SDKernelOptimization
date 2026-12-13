@@ -86,6 +86,8 @@ bench/dump.py                           real logits inputs (Qwen2.5-0.5B draft; 
 bench/kernel.py                         exactness test and per-call kernel time
 bench/memory.py                         extra peak GPU memory per call
 bench/sweep.py                          tile/block/vector sweep, correction split sweep, Nsight Compute counters
+bench/example.py                        example run on one batch: reference check and time of the three verifiers
+bench/figures.py                        report figures from the result CSVs (matplotlib)
 bench/decoder.py                        speculative decoding loop captured as one CUDA Graph per step (HF transformers, StaticCache)
 bench/e2e.py                            end-to-end decoding time with each verifier in that loop
 bench/run_all.sh                        run everything
@@ -99,6 +101,7 @@ results/                                measurements behind the numbers above (s
 conda env create -f env/environment.yml        # CUDA 12.8, PyTorch 2.8, transformers 5.23, FlashInfer 0.7.2
 source env/activate.sh                         # TORCH_CUDA_ARCH_LIST defaults to 8.6 (RTX 3090); set it for other GPUs
 python -m pytest tests -q                      # builds the extension on first use (a few minutes)
+python -m bench.example                        # one synthetic batch (no download): reference check + time per call
 bash bench/run_all.sh                          # full reproduction, about 1 h on an RTX 3090
 ```
 
