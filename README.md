@@ -77,7 +77,9 @@ Sources for every number: [results/README.md](results/README.md).
 ## Repository layout
 
 ```
-kernels/logit_fused_verification/       CUDA kernel (logit_fused_verification.cu) and device utilities (common.cuh)
+kernels/logit_fused_verification/       CUDA source: verify_kernel.cuh (kernel 1: LSE, acceptance), resample_kernel.cuh
+                                        (kernel 2: multi-block correction), inverse_cdf.cuh, primitives.cuh, and
+                                        logit_fused_verification.cu (input checks, tiling, launches, Python binding)
 specverify/logit_fused_verification.py  Python API: logit_fused_verify(cand, draft_logits, target_logits), JIT build
 specverify/reference.py                 FP64 reference sampler (correctness oracle)
 specverify/vllm_main/                   vLLM main rejection sampler, vendored from vllm-project/vllm @ b338d20 (Apache-2.0)

@@ -3,7 +3,7 @@
 logit_fused_verify(cand, draft_logits, target_logits) -> (out_tokens [B,K+1] int64, accepted_len [B] int32)
   out_tokens: 확정 토큰, 사용하지 않는 자리는 -1 (specverify.reference와 같은 형식)
 
-동작 (kernels/logit_fused_verification/logit_fused_verification.cu)
+동작 (kernels/logit_fused_verification/: verify_kernel.cuh, resample_kernel.cuh, 실행 코드는 logit_fused_verification.cu)
   1) 행(target K+1개, draft K개)마다 V를 G개 구간으로 나눠 block마다 online softmax 부분값 (max, sum-exp)을 계산
   2) 요청의 마지막 block이 부분값을 합쳐 LSE를 만들고 log-domain에서 수락 판정: u < exp(log p(x) - log q(x))
   3) 첫 거부 위치에서 max(p - q, 0)을 logits에서 즉석 계산해 inverse CDF로 보정 토큰을 뽑는다(전부 수락이면 p_K에서 bonus)
@@ -21,12 +21,13 @@ logit_fused_verify(cand, draft_logits, target_logits) -> (out_tokens [B,K+1] int
 - block: thread block 크기 {128, 256, 512, 1024}
 - vec: 16-byte vectorized load 사용 여부 (V가 4(fp32)/8(bf16)로 나누어떨어질 때만 적용)
 - lse_split: 행 하나를 몇 개 block으로 나눌지(G). None이면 SM 수 기반 자동 선택(auto_lse_split).
-- resample_split: 보정 샘플링을 몇 개 block으로 나눌지(G'). None(기본) = 자동(auto_resample_split), 0 = 단일 block(원래 S4).
+- resample_split: 보정 샘플링을 몇 개 block으로 나눌지(G'). None(기본) = 자동(auto_resample_split), 0 = 단일 block(첫 버전).
   기본값은 results/sweep/b26/resample.csv 기준: 모든 B에서 단일 block보다 1.01–1.97배 빠르다.
 - resample_block: 보정 샘플링 커널의 block 크기 (G' <= resample_block).
 """
 from __future__ import annotations
 
+import hashlib
 import math
 from functools import lru_cache
 from pathlib import Path
@@ -42,9 +43,14 @@ DEFAULT_BLOCK = 1024  # RTX A6000 sweep (B ∈ {1,16,64}, K=8, V=151936)
 
 @lru_cache(maxsize=1)
 def ext():
-    """CUDA 확장을 JIT 빌드한다(처음 한 번 수 분, 이후 캐시)."""
-    return load(name="logit_fused_verification_ext", sources=[str(SRC / "logit_fused_verification.cu")], extra_include_paths=[str(SRC)],
-                extra_cuda_cflags=["-O3", "-lineinfo", "--expt-relaxed-constexpr"], verbose=False)
+    """CUDA 확장을 JIT 빌드한다(처음 한 번 수 분, 이후 캐시).
+
+    torch는 sources만 해시하므로 헤더(.cuh) 해시를 빌드 인자에 넣어 헤더만 바뀌어도 다시 빌드되게 한다.
+    """
+    headers = hashlib.sha1(b"".join(p.read_bytes() for p in sorted(SRC.glob("*.cuh")))).hexdigest()[:12]
+    return load(name="logit_fused_verification_ext", sources=[str(SRC / "logit_fused_verification.cu")],
+                extra_include_paths=[str(SRC)], verbose=False,
+                extra_cuda_cflags=["-O3", "-lineinfo", "--expt-relaxed-constexpr", f"-DLFV_HEADERS_SHA={headers}"])
 
 
 _COUNTERS: dict[tuple[torch.device, int], torch.Tensor] = {}
