@@ -1,4 +1,4 @@
-// S4 (Logits-Fused) device 유틸리티.
+// Logit-Fused Verification device 유틸리티.
 //
 // - warp-shuffle 기반 block reduction / inclusive scan
 // - 16-byte vectorized load (fp32: 4개, bf16: 8개)

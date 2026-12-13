@@ -7,7 +7,7 @@ channels:
   - nodefaults
 dependencies:
   - python=3.11
-  - cuda-toolkit=12.8.1   # nvcc: S4 CUDA 확장 JIT 빌드, FlashInfer JIT 빌드
+  - cuda-toolkit=12.8.1   # nvcc: Logit-Fused Verification CUDA 확장 JIT 빌드, FlashInfer JIT 빌드
   - ninja
   - pip
   - pip:

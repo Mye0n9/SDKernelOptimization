@@ -1,11 +1,11 @@
-"""S4 tile 설정 sweep과 하드웨어 지표 (실제 Qwen logits, K=8, V=151936).
+"""Logit-Fused Verification tile 설정 sweep과 하드웨어 지표 (실제 Qwen logits, K=8, V=151936).
 
   python -m bench.sweep time    → results/sweep/<host>/sweep.csv
   python -m bench.sweep ncu     → results/sweep/<host>/ncu.csv   (Nsight Compute, 같은 입력)
   python -m bench.sweep resample → results/sweep/<host>/resample.csv  (보정 샘플링 block 분할 G')
   python -m bench.sweep report
 
-설정 (S4 커널 하나의 launch 인자)
+설정 (Logit-Fused Verification 커널 하나의 launch 인자)
   block  블록당 thread 수 {128, 256, 512, 1024}. phase 1(행 tile의 max·sum-exp)과 phase 4(보정 샘플링) 모두에 쓰인다
   G      행 하나를 나누는 tile 수 {1, 2, 4, 8, 16, 32}. tile 크기 = V/G. grid = B × (2K+1) × G 블록.
          auto = SM 수 × 2 / (B × 17) (specverify.logit_fused_verification.auto_lse_split, RTX 3090 B=1이면 9)
@@ -40,13 +40,13 @@ NCU_METRICS = ["gpu__time_duration.sum", "launch__grid_size", "launch__block_siz
                "dram__bytes_read.sum", "dram__bytes_write.sum", "lts__t_sector_hit_rate.pct"]
 
 
-def s4_call(c, d, t, block, G, vec, RS=0, rblock=256):
-    from specverify.logit_fused_verification import s4_logits
-    return lambda: s4_logits(c, d, t, seed=0, offset=0, block=block, vec=vec, lse_split=G,
+def logit_fused_call(c, d, t, block, G, vec, RS=0, rblock=256):
+    from specverify.logit_fused_verification import logit_fused_verify
+    return lambda: logit_fused_verify(c, d, t, seed=0, offset=0, block=block, vec=vec, lse_split=G,
                              resample_split=RS, resample_block=rblock)[0]
 
 
-RS_GS = (0, 4, 8, 16, 32, 64, 128)  # 0 = 단일 block (원래 S4)
+RS_GS = (0, 4, 8, 16, 32, 64, 128)  # 0 = 단일 block (원래 단일 block 버전)
 RS_BLOCKS = (128, 256, 512, 1024)
 
 
@@ -67,7 +67,7 @@ def time_resample():
                 for RS in sorted(set(RS_GS) | {auto}):
                     if RS > rblock:
                         continue
-                    ms = gtime(s4_call(c, dd, tt, 1024, None, True, RS, rblock))
+                    ms = gtime(logit_fused_call(c, dd, tt, 1024, None, True, RS, rblock))
                     rows.append({"workload": name, "B": B, "K": K, "resample_block": rblock, "resample_G": RS,
                                  "auto_RS": auto, "ms": ms, "host": host(), "gpu": torch.cuda.get_device_name(0)})
             base = next(r["ms"] for r in rows if r["workload"] == name and r["B"] == B and r["resample_G"] == 0)
@@ -112,7 +112,7 @@ def time_all():
             for block in BLOCKS:
                 for vec in (True, False):
                     for G in sorted(set(GS) | {auto}):
-                        ms = gtime(s4_call(c, dd, tt, block, G, vec))
+                        ms = gtime(logit_fused_call(c, dd, tt, block, G, vec))
                         rows.append({"workload": name, "B": B, "K": K, "block": block, "G": G, "vec": vec,
                                      "tile": -(-V // G), "grid": B * (2 * K + 1) * G, "auto_G": auto, "ms": ms,
                                      "host": host(), "gpu": torch.cuda.get_device_name(0)})
@@ -143,7 +143,7 @@ def ncu_driver(impl, B, block, G, vec):
     cand, d, t = load(WORKLOADS[0], K)
     idx = rows_for(cand.shape[0], B)
     c, dd, tt = cand[idx].contiguous(), d[idx].contiguous(), t[idx].contiguous()
-    call = s4_call(c, dd, tt, block, G or None, vec) if impl == "s4" else kernel_call(impl, c, dd, tt)
+    call = logit_fused_call(c, dd, tt, block, G or None, vec) if impl == "logit-fused" else kernel_call(impl, c, dd, tt)
     for _ in range(3):
         call()
     torch.cuda.synchronize()
@@ -161,9 +161,9 @@ def ncu_all():
     cases = []
     for B in BS:
         cases += [("softmax+flashinfer", B, 0, 0, True, "baseline"), ("vllm-main", B, 0, 0, True, "baseline"),
-                  ("s4", B, 1024, 0, True, "default")]
+                  ("logit-fused", B, 1024, 0, True, "default")]
         if best[B] != (1024, 0, True):
-            cases.append(("s4", B, *best[B], "best"))
+            cases.append(("logit-fused", B, *best[B], "best"))
     rows = []
     for impl, B, block, G, vec, kind in cases:
         log = OUT / host() / "ncu_raw" / f"{impl.replace('+', '_')}_B{B}_b{block}_G{G}_v{int(vec)}.csv"
@@ -191,7 +191,7 @@ def ncu_all():
         wavg = lambda m: sum(num(k.get(m)) * num(k.get("gpu__time_duration.sum")) for k in ks) / dur  # noqa: E731
         main = max(ks, key=lambda k: num(k.get("gpu__time_duration.sum")))
         rows.append({"impl": impl, "config": kind, "B": B, "block": block or main.get("launch__block_size"),
-                     "G": G if impl == "s4" else "", "vec": vec, "kernels": len(ks), "time_us": dur / 1e3,
+                     "G": G if impl == "logit-fused" else "", "vec": vec, "kernels": len(ks), "time_us": dur / 1e3,
                      "grid": main.get("launch__grid_size"), "regs_per_thread": main.get("launch__registers_per_thread"),
                      "achieved_occupancy_pct": wavg("sm__warps_active.avg.pct_of_peak_sustained_active"),
                      "sm_active_pct": wavg("sm__cycles_active.avg.pct_of_peak_sustained_elapsed"),
@@ -228,7 +228,7 @@ def report():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["time", "resample", "ncu", "report", "driver"])
-    ap.add_argument("--impl", default="s4")
+    ap.add_argument("--impl", default="logit-fused")
     ap.add_argument("--B", type=int, default=1)
     ap.add_argument("--block", type=int, default=1024)
     ap.add_argument("--G", type=int, default=0, help="0 = auto")

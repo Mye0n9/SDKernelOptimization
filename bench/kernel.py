@@ -1,4 +1,4 @@
-"""검증 커널 단독 비교: Softmax + FlashInfer vs vLLM main vs S4 (같은 입력, 같은 timer).
+"""검증 커널 단독 비교: Softmax + FlashInfer vs vLLM main vs logit-fused verification (같은 입력, 같은 timer).
 
   python -m bench.kernel exact    # 출력 분포가 target과 같은지 (작은 V, 요청 20만 개) → results/kernel/<host>/exact.csv
   python -m bench.kernel time     # 실제 Qwen logits dump, B ∈ {1,4,16,64}, K=8 → results/kernel/<host>/kernel.csv
@@ -31,8 +31,8 @@ def _verify_once(impl: str, cand, d, t, seed: int):
         vm = VllmMain(*cand.shape, seed0=seed)
         sampled, num = vm(cand, d, t)
         return sampled, num.long() - 1
-    from specverify.logit_fused_verification import s4_logits
-    out, acc = s4_logits(cand, d, t, seed=seed, offset=0)  # Philox subsequence = 요청 번호
+    from specverify.logit_fused_verification import logit_fused_verify
+    out, acc = logit_fused_verify(cand, d, t, seed=seed, offset=0)  # Philox subsequence = 요청 번호
     return out, acc.long()
 
 
@@ -49,7 +49,7 @@ def exact(n=200_000, V=64, k=2):
     theory = a[0] + a[0] * a[1]
     tv_noise = 0.5 * torch.sqrt(2 * p0 * (1 - p0) / (torch.pi * n)).sum().item()  # 같은 n 다항 표본의 기대 TV
     rows = []
-    for impl in ("vllm-main", "s4"):
+    for impl in ("vllm-main", "logit-fused"):
         out, acc = _verify_once(impl, cand, d, t, seed=12345)
         emp = torch.bincount(out[:, 0], minlength=V).float() / n
         tv = 0.5 * (emp - p0).abs().sum().item()
@@ -75,7 +75,7 @@ def time_all(pair: str = "0.5b-1.5b"):
             idx = rows_for(cand.shape[0], B)
             c, dd, tt = cand[idx].contiguous(), d[idx].contiguous(), t[idx].contiguous()
             acc = {impl: torch.stack([_verify_once(impl, c, dd, tt, seed=1000 * (s + 1))[1].float().mean()
-                                      for s in range(N_ACC)]).mean().item() for impl in ("vllm-main", "s4")}
+                                      for s in range(N_ACC)]).mean().item() for impl in ("vllm-main", "logit-fused")}
             for impl in VERIFIERS:
                 ms = gtime(kernel_call(impl, c, dd, tt))
                 ma = acc.get(impl, float("nan"))
@@ -96,11 +96,11 @@ def report():
         print(f"== {f.parent.name}/{f.name} (us per call)")
         for name in dict.fromkeys(r["workload"] for r in rs):
             for B in BS:
-                fi, vm, s4 = (tab.get((name, B, i)) for i in VERIFIERS)
-                if None in (fi, vm, s4):
+                fi, vm, lf = (tab.get((name, B, i)) for i in VERIFIERS)
+                if None in (fi, vm, lf):
                     continue
-                print(f"  {name.split('__')[0]:10s} B={B:<3d} FI {fi * 1e3:7.1f}  vLLM {vm * 1e3:6.1f}  S4 {s4 * 1e3:6.1f}  "
-                      f"FI/S4 x{fi / s4:5.2f}  vLLM/S4 x{vm / s4:4.2f}")
+                print(f"  {name.split('__')[0]:10s} B={B:<3d} FI {fi * 1e3:7.1f}  vLLM {vm * 1e3:6.1f}  LF {lf * 1e3:6.1f}  "
+                      f"FI/LF x{fi / lf:5.2f}  vLLM/LF x{vm / lf:4.2f}")
 
 
 def main():

@@ -3,7 +3,7 @@
 # GPU 1장. RTX 3090 기준 약 2–3시간(처음이면 모델·데이터셋 다운로드와 확장 빌드 시간 추가).
 #   bash bench/run_all.sh                         # 전부
 #   STEPS="test kernel" bash bench/run_all.sh     # 일부만 (test dump exact kernel memory e2e sweep 7b)
-#   sweep: S4 tile 설정 sweep + Nsight Compute 지표.  7b: target 7B dump·커널·전체 시간 (GPU 메모리 24 GB 이상)
+#   sweep: Logit-Fused Verification tile 설정 sweep + Nsight Compute 지표.  7b: target 7B dump·커널·전체 시간 (GPU 메모리 24 GB 이상)
 # Slurm: sbatch --gres=gpu:1 -c 4 -t 02:00:00 -o logs/run-%j.out bench/run_all.sh
 set -eo pipefail
 cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")/..}"

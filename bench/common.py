@@ -1,9 +1,9 @@
-"""측정 공통: 입력 dump, 타이머, 검증기 3종(Softmax + FlashInfer, vLLM main, S4).
+"""측정 공통: 입력 dump, 타이머, 검증기 3종(Softmax + FlashInfer, vLLM main, logit-fused verification).
 
 검증기 입력은 모두 같다: cand [B,K] int64, d (draft logits) [B,K,V], t (target logits) [B,K+1,V], temperature 1.
   softmax+flashinfer  torch.softmax로 FP32 확률 q, p를 만들고 flashinfer.sampling.chain_speculative_sampling (기준)
   vllm-main           vLLM main(Model Runner V2)의 logits 기반 rejection_sample (specverify/vllm_main, Triton)
-  s4                  우리 Logits-Fused 커널 (specverify/logit_fused_verification.py)
+  logit-fused         우리 Logit-Fused Verification 커널 (specverify/logit_fused_verification.py)
 
 두 가지 형태로 쓴다.
   kernel_call(name, c, d, t)  인자 없는 callable. 고정 seed (커널 단독 시간, bench/kernel.py · bench/memory.py)
@@ -21,7 +21,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data" / "spec_workloads"   # bench/dump.py가 만든 logits dump
 RES = ROOT / "results"
-VERIFIERS = ("softmax+flashinfer", "vllm-main", "s4")
+VERIFIERS = ("softmax+flashinfer", "vllm-main", "logit-fused")
 DATASETS = ("sharegpt", "humaneval", "gsm8k")
 # draft → target (같은 tokenizer, vocab 151936으로 자름). 0.5B→7B는 크기 차이 14배
 PAIRS = {"0.5b-1.5b": ("Qwen/Qwen2.5-0.5B", "Qwen/Qwen2.5-1.5B"), "0.5b-7b": ("Qwen/Qwen2.5-0.5B", "Qwen/Qwen2.5-7B")}
@@ -135,9 +135,9 @@ def kernel_call(name: str, cand, d, t, seed: int = 0):
         vm = VllmMain(*cand.shape, seed0=seed)
         vm.ds[:, 1:].copy_(cand)
         return lambda: vm(cand, d, t, copy_cand=False)[0]
-    if name == "s4":
-        from specverify.logit_fused_verification import s4_logits
-        return lambda: s4_logits(cand, d, t, seed=seed, offset=0)[0]
+    if name == "logit-fused":
+        from specverify.logit_fused_verification import logit_fused_verify
+        return lambda: logit_fused_verify(cand, d, t, seed=seed, offset=0)[0]
     raise ValueError(name)
 
 
@@ -173,5 +173,5 @@ class Verifier:
             self.vm.seed.add_(B)
             sampled, num = self.vm(cand, d, t)
             return torch.where(self.ar[None] < num[:, None].long(), sampled, -1)
-        from specverify.logit_fused_verification import s4_logits  # uniform을 graph 안에서 torch.rand로 만든다(기본 CUDA generator)
-        return s4_logits(cand, d, t, torch.rand(B, K, device=cand.device), torch.rand(B, device=cand.device))[0]
+        from specverify.logit_fused_verification import logit_fused_verify  # uniform을 graph 안에서 torch.rand로 만든다(기본 CUDA generator)
+        return logit_fused_verify(cand, d, t, torch.rand(B, K, device=cand.device), torch.rand(B, device=cand.device))[0]

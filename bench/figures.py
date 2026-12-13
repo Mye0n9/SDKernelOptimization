@@ -2,7 +2,7 @@
 
   python -m bench.figures          → results/figures/fig{1,2,3,4}_*.{pdf,png}
 
-fig1  S4 time over block × G for B = 1 and B = 64 (tile sweep), colored by time / best in the panel
+fig1  logit-fused verification time over block × G for B = 1 and B = 64 (tile sweep), colored by time / best in the panel
 fig2  verification time vs B: softmax + FlashInfer, vLLM main, logit-fused verification single-block and final
 fig3  one decoding step's GPU time by part vs wall time, eager vs graph loop (K = 8, FI)
 fig4  end-to-end time as optimizations are added, (a) B = 1 and (b) B = 64
@@ -78,9 +78,9 @@ def fig2():
         t[(r["impl"], int(r["B"]))].append(float(r["ms"]) * 1e3)
     for r in rows(RES / "sweep/b26/resample.csv"):  # single-block correction, old default G, same machine
         if int(r["resample_G"]) == 0 and int(r["resample_block"]) == 256:
-            t[("s4single", int(r["B"]))].append(float(r["ms"]) * 1e3)
+            t[("logit-fused-single", int(r["B"]))].append(float(r["ms"]) * 1e3)
     series = [("softmax+flashinfer", "Softmax + FlashInfer"), ("vllm-main", "vLLM main"),
-              ("s4single", "Logit-fused verification (single-block)"), ("s4", "Logit-fused verification (final)")]
+              ("logit-fused-single", "Logit-fused verification (single-block)"), ("logit-fused", "Logit-fused verification (final)")]
     fig, ax = plt.subplots(figsize=(4.2, 3.0))
     w = 0.2
     for i, (key, label) in enumerate(series):
@@ -137,9 +137,9 @@ def fig4():
 
     # end-to-end as optimizations are added
     for ax, B, conf, tag in ((b, 1, [("HF", "HF"), ("dyn-K8-FI", "eager"), ("graph-K8-FI", "+graph"),
-                                      ("graph-K2-FI", "+K=2"), ("graph-K2-S4", "+logit-fused")], "(a) B = 1"),
+                                      ("graph-K2-FI", "+K=2"), ("graph-K2-logit-fused", "+logit-fused")], "(a) B = 1"),
                              (c, 64, [("dyn-K8-FI", "eager"), ("graph-K8-FI", "+graph"), ("graph-K2-FI", "+K=2"),
-                                      ("graph-K2-S4", "+logit-fused")], "(b) B = 64")):
+                                      ("graph-K2-logit-fused", "+logit-fused")], "(b) B = 64")):
         vals = [summ[(B, k)] for k, _ in conf]
         ax.barh(range(len(conf)), vals, 0.6, color=[TAB[0]] * (len(conf) - 1) + [TAB[3]])
         for y, (v, (_, lab)) in enumerate(zip(vals, conf)):

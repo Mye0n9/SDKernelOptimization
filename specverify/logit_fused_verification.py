@@ -1,6 +1,6 @@
-"""S4 (Logits-Fused) CUDA 커널의 Python 인터페이스.
+"""Logit-Fused Verification CUDA 커널의 Python 인터페이스.
 
-s4_logits(cand, draft_logits, target_logits) -> (out_tokens [B,K+1] int64, accepted_len [B] int32)
+logit_fused_verify(cand, draft_logits, target_logits) -> (out_tokens [B,K+1] int64, accepted_len [B] int32)
   out_tokens: 확정 토큰, 사용하지 않는 자리는 -1 (specverify.reference와 같은 형식)
 
 동작 (kernels/logit_fused_verification/logit_fused_verification.cu)
@@ -43,7 +43,7 @@ DEFAULT_BLOCK = 1024  # RTX A6000 sweep (B ∈ {1,16,64}, K=8, V=151936)
 @lru_cache(maxsize=1)
 def ext():
     """CUDA 확장을 JIT 빌드한다(처음 한 번 수 분, 이후 캐시)."""
-    return load(name="s4_kernels", sources=[str(SRC / "logit_fused_verification.cu")], extra_include_paths=[str(SRC)],
+    return load(name="logit_fused_verification_ext", sources=[str(SRC / "logit_fused_verification.cu")], extra_include_paths=[str(SRC)],
                 extra_cuda_cflags=["-O3", "-lineinfo", "--expt-relaxed-constexpr"], verbose=False)
 
 
@@ -55,7 +55,7 @@ def _counter(device: torch.device, n: int, slot: int = 0) -> torch.Tensor:
 
     같은 장치의 여러 stream에서 동시에 실행하면 공유되므로 안전하지 않다.
     """
-    key = (torch.device(device), slot)  # slot 0: s4_logits_kernel, 1: s4_resample_kernel
+    key = (torch.device(device), slot)  # slot 0: logit_fused_verify_kernel, 1: logit_fused_resample_kernel
     c = _COUNTERS.get(key)
     if c is None or c.numel() < n:
         c = torch.zeros(max(n, 1024), dtype=torch.int32, device=key[0])
@@ -91,7 +91,7 @@ def auto_resample_split(B: int, device, *, block: int = 256, waves: float = 4.0,
     return max(1, min(g, V // min_chunk, block))
 
 
-def s4_logits(cand_ids, draft_logits, target_logits, u_accept=None, u_sample=None, *, seed: int = 0,
+def logit_fused_verify(cand_ids, draft_logits, target_logits, u_accept=None, u_sample=None, *, seed: int = 0,
               offset: int = 0, block: int = DEFAULT_BLOCK, vec: bool = True, lse_split: int | None = None,
               resample_split: int | None = None, resample_block: int = 256, return_lse: bool = False):
     """draft_logits=None이면 one-hot draft(q = e_cand, n-gram 등). return_lse=True면 행별 LSE [B,R]도 돌려준다."""
@@ -106,6 +106,6 @@ def s4_logits(cand_ids, draft_logits, target_logits, u_accept=None, u_sample=Non
     else:
         ua, us = u_accept.float().contiguous(), u_sample.float().contiguous()
     c2 = _counter(target_logits.device, B, slot=1) if resample_split > 0 else None
-    return tuple(ext().s4_logits(cand_ids, draft_logits, target_logits, ua, us, seed, offset,
+    return tuple(ext().logit_fused_verify(cand_ids, draft_logits, target_logits, ua, us, seed, offset,
                                  _counter(target_logits.device, B), block, vec, G, return_lse,
                                  resample_split, resample_block, c2))

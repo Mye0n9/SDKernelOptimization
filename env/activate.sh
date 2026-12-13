@@ -1,16 +1,16 @@
 # Usage: source env/activate.sh
 # conda 환경(specsamp)을 켜고 CUDA 확장 빌드 변수를 설정한다. 아래 변수는 실행 전에 바꿔 지정할 수 있다.
-#   S4_CONDA_ENV          conda 환경 이름 (기본 specsamp)
+#   SPECVERIFY_CONDA_ENV          conda 환경 이름 (기본 specsamp)
 #   TORCH_CUDA_ARCH_LIST  빌드할 GPU 아키텍처 (기본 8.6 = RTX 3090; 4090은 8.9, H100은 9.0)
 #   HF_HOME               Hugging Face 캐시 (모델·데이터셋). 지정하지 않으면 HF 기본값(~/.cache/huggingface)
-# conda가 PATH에 없으면(비대화형 셸, sbatch) 흔한 설치 위치에서 찾는다. S4_CONDA로 직접 지정 가능.
+# conda가 PATH에 없으면(비대화형 셸, sbatch) 흔한 설치 위치에서 찾는다. SPECVERIFY_CONDA로 직접 지정 가능.
 if ! command -v conda >/dev/null 2>&1; then
-  for c in "$S4_CONDA" "$HOME/miniconda3" "$HOME/anaconda3" "$HOME/miniforge3"; do
+  for c in "$SPECVERIFY_CONDA" "$HOME/miniconda3" "$HOME/anaconda3" "$HOME/miniforge3"; do
     if [ -n "$c" ] && [ -x "$c/bin/conda" ]; then export PATH="$c/bin:$PATH"; break; fi
   done
 fi
 eval "$(conda shell.bash hook)"
-conda activate "${S4_CONDA_ENV:-specsamp}"
+conda activate "${SPECVERIFY_CONDA_ENV:-specsamp}"
 
 export CUDA_HOME="$CONDA_PREFIX"
 export PATH="$CUDA_HOME/bin:$PATH"

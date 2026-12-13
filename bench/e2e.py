@@ -1,4 +1,4 @@
-"""전체 decoding 시간: 같은 step 전체 CUDA Graph loop에 검증기만 바꿔 끼운다 (Softmax + FlashInfer / vLLM main / S4).
+"""전체 decoding 시간: 같은 step 전체 CUDA Graph loop에 검증기만 바꿔 끼운다 (Softmax + FlashInfer / vLLM main / logit-fused verification).
 
   python -m bench.e2e                          # B ∈ {1, 64}, K ∈ {2, 8}, 세션 10회 → results/e2e/<host>/e2e.csv, e2e_summary.csv
   python -m bench.e2e --Bs 1 --Ks 2 --sessions 1 --suffix _smoke
@@ -23,7 +23,7 @@ import torch
 from bench.common import PAIRS, RES, Verifier, host, write
 from bench.decoder import StaticDecoder, load_model, load_prompts, max_len_for
 
-LABEL = {"softmax+flashinfer": "FI", "vllm-main": "vLLM", "s4": "S4"}
+LABEL = {"softmax+flashinfer": "FI", "vllm-main": "vLLM", "logit-fused": "logit-fused"}
 ACC_EST = {2: 1.3, 3: 1.7, 4: 2.0, 6: 2.5, 8: 2.8}  # 평균 수락 길이 대략값(StaticCache 크기 산정용)
 
 

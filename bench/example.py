@@ -14,7 +14,7 @@ import argparse
 import torch
 
 from bench.common import gtime, kernel_call, load, rows_for, workload
-from specverify.logit_fused_verification import s4_logits
+from specverify.logit_fused_verification import logit_fused_verify
 from specverify.reference import reference_chain_sampling
 
 
@@ -53,7 +53,7 @@ def main():
     g = torch.Generator(device="cuda").manual_seed(1)
     ua = torch.rand(B, K, device="cuda", generator=g)
     us = torch.rand(B, device="cuda", generator=g)
-    out, acc = s4_logits(cand, d, t, ua, us)
+    out, acc = logit_fused_verify(cand, d, t, ua, us)
     ref = reference_chain_sampling(cand, torch.softmax(d.double(), -1), torch.softmax(t.double(), -1),
                                    ua.double(), us.double())
     same = (out == ref.out_tokens).all(dim=1)
@@ -64,7 +64,7 @@ def main():
     # 2) time per call (CUDA Graph replay, median)
     print("time per call:")
     for name, label in (("softmax+flashinfer", "softmax + FlashInfer"), ("vllm-main", "vLLM main"),
-                        ("s4", "logit-fused verification")):
+                        ("logit-fused", "logit-fused verification")):
         print(f"  {label:26s} {gtime(kernel_call(name, cand, d, t)) * 1e3:9.1f} us")
 
 

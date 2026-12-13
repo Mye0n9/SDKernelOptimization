@@ -1,4 +1,4 @@
-// S4 (Logits-Fused) exact chain speculative sampling: logits에서 바로 검증한다. 확률 텐서를 만들지 않는다.
+// Logit-Fused Verification exact chain speculative sampling: logits에서 바로 검증한다. 확률 텐서를 만들지 않는다.
 //
 // 입출력
 //   cand      [B,K]    int64  draft 분포 q에서 샘플링된 후보
@@ -17,16 +17,16 @@ namespace specsamp {
 
 constexpr int kMaxK = 32;  // warp 하나로 수락 chain을 판정한다
 
-// ============================================================== S4 logits-fused
+// ============================================================== Logit-Fused Verification
 // 1D grid B * R * G, R = 2K+1 (target 행 K+1개, draft 행 K개), G = 행당 분할 수.
 // ONEHOT: draft logits가 없다(R = K+1). log q(x) = 0, residual = p_j에서 x_j만 0.
 // 1) 각 block이 한 행의 V/G 구간에서 online softmax (max, sum-exp) 부분값을 workspace에 쓴다.
 // 2) 요청 b의 R*G개 block 중 마지막 block이 부분값을 합쳐 LSE를 만들고,
 //    log-domain 수락 판정 → 거부 행(또는 bonus 행)에서 확률을 즉석 계산해 lazy 샘플링한다.
 // FP32 확률 텐서는 만들지 않는다. 읽는 양: 모든 행 1회 + 거부/bonus 행 2~4회(reduce, scan).
-// defer=true면 phase 4를 건너뛰고(acc_len, LSE만 기록) s4_resample_kernel이 보정 샘플링을 여러 block으로 나눠 한다.
+// defer=true면 phase 4를 건너뛰고(acc_len, LSE만 기록) logit_fused_resample_kernel이 보정 샘플링을 여러 block으로 나눠 한다.
 template <int BLOCK, int VEC, typename T, bool ONEHOT>
-__global__ void __launch_bounds__(BLOCK) s4_logits_kernel(const int64_t* __restrict__ cand, const T* __restrict__ d,
+__global__ void __launch_bounds__(BLOCK) logit_fused_verify_kernel(const int64_t* __restrict__ cand, const T* __restrict__ d,
                                                           const T* __restrict__ t, Uniforms U, int K, int64_t V,
                                                           int G, int64_t chunk, float2* ws_ms, unsigned* counter,
                                                           int64_t* out, int* acc_len, float* lse_out, bool defer) {
@@ -97,7 +97,7 @@ __global__ void __launch_bounds__(BLOCK) s4_logits_kernel(const int64_t* __restr
 
   // ---- phase 4: lazy 보정/bonus 샘플링 (확률 즉석 계산)
   const int j = s_j;
-  if (defer) {  // 보정/bonus 토큰은 s4_resample_kernel이 여러 block으로 뽑는다(LSE는 lse_out에 있다)
+  if (defer) {  // 보정/bonus 토큰은 logit_fused_resample_kernel이 여러 block으로 뽑는다(LSE는 lse_out에 있다)
     if (threadIdx.x == 0) {
       write_output(cand, b, K, j, -1, out, acc_len);
       counter[b] = 0;
@@ -124,14 +124,14 @@ __global__ void __launch_bounds__(BLOCK) s4_logits_kernel(const int64_t* __restr
   }
 }
 
-// ============================================================== S4 split resample
-// grid (G, B). s4_logits_kernel(defer=true) 다음에 실행한다. 요청 b의 첫 거부 위치 j = acc_len[b]
+// ============================================================== Logit-Fused Verification: split resample
+// grid (G, B). logit_fused_verify_kernel(defer=true) 다음에 실행한다. 요청 b의 첫 거부 위치 j = acc_len[b]
 // (j == K면 bonus)의 가중치 행 w = max(p_j - q_j, 0) (bonus는 p_K)를 G개 구간으로 나눈다. w는 logits와 LSE에서 즉석 계산.
 // 1) block g가 구간 g의 w 합을 workspace에 쓴다 → 행 전체를 G개 SM이 병렬로 한 번 읽는다.
 // 2) 요청 b의 마지막 block이 G개 부분합을 block scan해 u·total이 들어가는 구간 g*를 찾고, g* 구간만 scan한다.
 // 결과는 단일 block inverse CDF(sample_residual)와 같은 규칙: cdf[i] > u·total인 최초 i (FP32 합산 순서만 다름).
 template <int BLOCK, int VEC, typename T, bool ONEHOT>
-__global__ void __launch_bounds__(BLOCK) s4_resample_kernel(const int64_t* __restrict__ cand, const T* __restrict__ d,
+__global__ void __launch_bounds__(BLOCK) logit_fused_resample_kernel(const int64_t* __restrict__ cand, const T* __restrict__ d,
                                                             const T* __restrict__ t, const float* __restrict__ lse,
                                                             const int* __restrict__ acc_len, Uniforms U, int K,
                                                             int64_t V, int G, int64_t chunk, float* ws_sum,
@@ -285,7 +285,7 @@ int vec_width(const torch::Tensor& x, bool vec) {
     else { constexpr int VEC = 1; __VA_ARGS__; }                                        \
   }
 
-std::vector<torch::Tensor> s4_logits(torch::Tensor cand, c10::optional<torch::Tensor> d, torch::Tensor t,
+std::vector<torch::Tensor> logit_fused_verify(torch::Tensor cand, c10::optional<torch::Tensor> d, torch::Tensor t,
                                      c10::optional<torch::Tensor> u_accept, c10::optional<torch::Tensor> u_sample,
                                      int64_t seed, int64_t offset, torch::Tensor counter, int64_t block, bool vec,
                                      int64_t G, bool return_lse, int64_t resample_G, int64_t resample_block,
@@ -307,17 +307,17 @@ std::vector<torch::Tensor> s4_logits(torch::Tensor cand, c10::optional<torch::Te
   auto out = torch::empty({B, K + 1}, cand.options());
   auto acc_len = torch::empty({B}, cand.options().dtype(torch::kInt32));
   auto ws = torch::empty({B * R * G * 2}, t.options().dtype(torch::kFloat32));
-  const bool split = resample_G > 0;  // 보정 샘플링을 s4_resample_kernel(G' block)로
+  const bool split = resample_G > 0;  // 보정 샘플링을 logit_fused_resample_kernel(G' block)로
   auto lse = (return_lse || split) ? torch::empty({B, R}, t.options().dtype(torch::kFloat32)) : torch::Tensor();
   auto stream = at::cuda::getCurrentCUDAStream();
-#define SS_LAUNCH_S4(ONEHOT)                                                                                   \
-  s4_logits_kernel<BLOCK, VEC, T, ONEHOT><<<(unsigned)(B * R * G), BLOCK, 0, stream>>>(                       \
+#define SS_LAUNCH_VERIFY(ONEHOT)                                                                                   \
+  logit_fused_verify_kernel<BLOCK, VEC, T, ONEHOT><<<(unsigned)(B * R * G), BLOCK, 0, stream>>>(                       \
       cand.data_ptr<int64_t>(), opt_ptr<T, VEC>(d), reinterpret_cast<const T*>(t.data_ptr()), U, K, V, (int)G, \
       chunk, reinterpret_cast<float2*>(ws.data_ptr<float>()), reinterpret_cast<unsigned*>(counter.data_ptr<int>()), \
       out.data_ptr<int64_t>(), acc_len.data_ptr<int>(), lse.defined() ? lse.data_ptr<float>() : nullptr, split)
   SS_DISPATCH_BLOCK(block, SS_DISPATCH_TYPE_VEC(t, vw,
-      if (onehot) { SS_LAUNCH_S4(true); } else { SS_LAUNCH_S4(false); }));
-#undef SS_LAUNCH_S4
+      if (onehot) { SS_LAUNCH_VERIFY(true); } else { SS_LAUNCH_VERIFY(false); }));
+#undef SS_LAUNCH_VERIFY
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   if (split) {
     TORCH_CHECK(counter2.has_value(), "counter2 is required when resample_G > 0");
@@ -330,7 +330,7 @@ std::vector<torch::Tensor> s4_logits(torch::Tensor cand, c10::optional<torch::Te
     auto ws2 = torch::empty({B * G2}, t.options().dtype(torch::kFloat32));
     const dim3 grid2((unsigned)(G2 * B));
 #define SS_LAUNCH_RS(ONEHOT)                                                                                     \
-  s4_resample_kernel<BLOCK, VEC, T, ONEHOT><<<grid2, BLOCK, 0, stream>>>(                                       \
+  logit_fused_resample_kernel<BLOCK, VEC, T, ONEHOT><<<grid2, BLOCK, 0, stream>>>(                                       \
       cand.data_ptr<int64_t>(), opt_ptr<T, VEC>(d), reinterpret_cast<const T*>(t.data_ptr()), lse.data_ptr<float>(), \
       acc_len.data_ptr<int>(), U, K, V, (int)G2, chunk2, ws2.data_ptr<float>(),                                 \
       reinterpret_cast<unsigned*>(counter2->data_ptr<int>()), out.data_ptr<int64_t>())
@@ -346,6 +346,6 @@ std::vector<torch::Tensor> s4_logits(torch::Tensor cand, c10::optional<torch::Te
 }  // namespace specsamp
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("s4_logits", &specsamp::s4_logits, "S4 logits-fused exact chain speculative sampling");
+  m.def("logit_fused_verify", &specsamp::logit_fused_verify, "Logit-Fused Verification: exact chain speculative sampling");
   m.def("offset_stride", []() { return (int64_t)specsamp::kOffsetStride; });
 }
